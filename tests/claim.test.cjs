@@ -808,3 +808,228 @@ test('five definite busy refusals use increasing nonces without historical scans
   const ns = nonces(h).map(BigInt);
   assert.ok(ns.every((n, i) => i === 0 || n > ns[i - 1]));
 });
+
+// ---- HTTP 409 nonce_reused ----
+const FLOOR = '1795611691629000000';
+const reused = (floor = FLOOR, extra = {}) => (h) => cliErr({
+  code: 'FAUCET_REFUSED', reason: 'nonce_reused', status: 409, nonce: h.state.nonce,
+  message: `Faucet request failed: HTTP 409 - Nonce already used${floor ? '; sign a nonce greater than ' + floor : ''} (nonce ${h.state.nonce})`, ...extra,
+});
+
+test('409 classification: only a 409 that says the nonce was used is nonce_reused', () => {
+  const msg = `Faucet request failed: HTTP 409 - Nonce already used; sign a nonce greater than ${FLOOR}`;
+  const c = classifyClaim(cliErr({ code: 'FAUCET_REFUSED', reason: 'nonce_reused', status: 409, nonce: '77', message: msg }));
+  assert.equal(c.kind, 'stop'); assert.equal(c.keep, 'refuse'); assert.equal(c.nonceReused, true);
+  assert.equal(c.nonceFloor, FLOOR); assert.equal(c.refusalNonce, '77'); assert.equal(c.details, 'FAUCET_REFUSED, nonce_reused, HTTP 409');
+  // the sentence alone is enough when the reason field is missing
+  assert.equal(classifyClaim(cliErr({ code: 'FAUCET_REFUSED', status: 409, nonce: '77', message: msg })).nonceReused, true);
+  // other 409 answers are not nonce_reused and never allow a new nonce
+  for (const o of [{ reason: 'something_else', message: 'conflict' }, { message: 'conflict' }, { reason: 'agent_cooldown', message: 'Faucet request failed: HTTP 409 - cooling down' }]) {
+    const x = classifyClaim(cliErr({ code: 'FAUCET_REFUSED', status: 409, nonce: '77', ...o }));
+    assert.equal(x.kind, 'stop'); assert.equal(x.keep, 'keep'); assert.ok(!x.nonceReused); assert.ok(!x.refusalNonce);
+  }
+  // the reason alone with another status is not a 409
+  assert.ok(!classifyClaim(cliErr({ code: 'FAUCET_REFUSED', reason: 'nonce_reused', status: 400, nonce: '77' })).nonceReused);
+  // without the structured code or a numeric nonce it is kept, never retried with a new nonce
+  assert.equal(classifyClaim(cliErr({ code: 'SOMETHING', reason: 'nonce_reused', status: 409, nonce: '77' })).keep, 'keep');
+  assert.equal(classifyClaim(cliErr({ code: 'FAUCET_REFUSED', reason: 'nonce_reused', status: 409, nonce: 'x' })).keep, 'keep');
+});
+
+test('409 nonce_reused after a definite refusal: the next attempt signs a nonce above the floor, 2 minutes later', async () => {
+  const h = harness({ cli: [reused(), cliOk()] });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'finalized'); assert.equal(h.cliCalls.length, 2);
+  const [a, b] = nonces(h).map(BigInt);
+  assert.equal(b, BigInt(FLOOR) + 1n); assert.ok(b > a);
+  assert.deepEqual(gaps(h), [120000]); assert.deepEqual(h.sleeps.filter((x) => x === 120000), [120000]);
+  assert.ok(h.logs.some((l) => /already used/.test(l) && /higher nonce/.test(l)));
+});
+
+test('409 nonce_reused without a floor still moves to a higher nonce', async () => {
+  const h = harness({ cli: [reused(null), cliOk()] });
+  assert.equal((await claimFlow(h.deps)).outcome, 'finalized');
+  const [a, b] = nonces(h).map(BigInt); assert.ok(b > a);
+});
+
+test('409 with a floor below the refused nonce is inconsistent: no new nonce, record kept', async () => {
+  const h = harness({ cli: [reused('5')] });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'stopped'); assert.equal(h.cliCalls.length, 1); assert.equal(h.state.status, 'refused');
+  assert.ok(h.logs.some((l) => /does not fit/.test(l)));
+});
+
+test('409 with a floor that leaves no 19-digit nonce stops without a request', async () => {
+  const h = harness({ cli: [reused('9999999999999999999')] });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'stopped'); assert.equal(h.cliCalls.length, 1);
+});
+
+test('a generic 409 never creates a new nonce', async () => {
+  const h = harness({ cli: [cliErr({ code: 'FAUCET_REFUSED', reason: 'something_else', status: 409, nonce: '1' })] });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'stopped'); assert.equal(h.cliCalls.length, 1); assert.equal(nonces(h).length, 1);
+  assert.notEqual(h.state.status, 'refused');
+});
+
+test('409 after an uncertain outcome never creates a new nonce', async () => {
+  const h = harness({ cli: [UNKNOWN(), reused(), reused(), reused(), reused()] });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'exhausted'); assert.equal(h.cliCalls.length, 5);
+  assert.equal(nonces(h).length, 1, 'every attempt reconciled the same nonce');
+  assert.ok(h.logs.some((l) => /may have been accepted/.test(l)));
+  assert.equal(h.state.status, 'pending'); assert.equal(h.state.everUncertain, true);
+});
+
+test('409 on a resumed record that already had attempts is treated as uncertain', async () => {
+  const h = harness({ cli: [reused(), cliOk()], state: { status: 'pending', nonce: '1796079799549', baseline: (5n * UNIT).toString(), baselineBlock: 400, attempts: 1, notBefore: 0 } });
+  await claimFlow(h.deps);
+  assert.deepEqual(nonces(h), ['1796079799549']);
+});
+
+test('409 after a busy refusal in the same claim may use a higher nonce, and a later busy keeps the floor logic', async () => {
+  const busy = (h) => cliErr({ code: 'FAUCET_REFUSED', reason: 'faucet_busy', status: 503, nonce: h.state.nonce });
+  const h = harness({ cli: [busy, reused(), busy, cliOk()] });
+  assert.equal((await claimFlow(h.deps)).outcome, 'finalized');
+  const ns = nonces(h).map(BigInt);
+  assert.equal(ns.length, 4); assert.ok(ns.every((n, i) => i === 0 || n > ns[i - 1]));
+  assert.ok(ns[2] > BigInt(FLOOR));
+  assert.ok(ns[3] > ns[2], 'the floor of an older refusal is not reused for a later busy refusal');
+  assert.equal(h.state.refusalKind, undefined);
+});
+
+test('the five attempt limit and the 429 stop still apply to 409 refusals', async () => {
+  const above = (h) => reused(String(BigInt(h.state.nonce) + 10n))(h);
+  const h = harness({ cli: Array.from({ length: 5 }, () => above) });
+  const r = await claimFlow(h.deps);
+  assert.equal(h.cliCalls.length, 5); assert.equal(r.outcome, 'stopped'); assert.equal(h.state.status, 'refused');
+  assert.equal(nonces(h).length, 5); assert.deepEqual(gaps(h), [120000, 120000, 120000, 120000]);
+  const h2 = harness({ cli: [reused(), cliErr({ code: 'RATE_LIMITED', reason: 'ip_cooldown', status: 429, nonce: '1' })] });
+  const r2 = await claimFlow(h2.deps);
+  assert.equal(h2.cliCalls.length, 2); assert.equal(r2.outcome, 'stopped');
+});
+
+test('a later run with claim new uses the saved nonce floor', async () => {
+  const state = { status: 'refused', nonce: '1796079799549', lastReason: 'FAUCET_REFUSED, nonce_reused, HTTP 409', refusalKind: 'nonce_reused', nonceFloor: FLOOR, waitKind: 'refused', notBefore: 0, attempts: 5, burstDone: true };
+  const h = harness({ state, allowNew: true, cli: [cliOk()] });
+  assert.equal((await claimFlow(h.deps)).outcome, 'finalized');
+  assert.equal(nonces(h)[0], (BigInt(FLOOR) + 1n).toString());
+  const no = harness({ state, allowNew: false });
+  assert.equal((await claimFlow(no.deps)).outcome, 'stopped'); assert.equal(no.cliCalls.length, 0);
+});
+
+// ---- telemetry ----
+const busy503 = (extra = {}) => (h) => cliErr({ code: 'FAUCET_REFUSED', reason: 'faucet_busy', status: 503, nonce: h.state.nonce, retry_after_seconds: 1, ...extra });
+const withTelemetry = (h, fetchLimits) => {
+  h.records = [];
+  h.deps.recordAttempt = (r) => h.records.push(r);
+  if (fetchLimits) h.deps.fetchLimits = fetchLimits;
+  h.deps.telemetryLimitsTimeout = 20;
+  return h;
+};
+
+test('telemetry: one record per attempt with time, nonce, answer, pendingGrants and retry time', async () => {
+  let reads = 0;
+  const h = withTelemetry(harness({ cli: [busy503(), busy503(), cliOk()], limits: okLimits({ faucet: { status: 'open', signer: ACCT.faucet, pendingGrants: 14, agent: { grantFlop: 1, refillFlop: 10 } } }) }),
+    async () => { reads++; return { claimService: { genesisHash: GEN }, faucet: { status: 'open', signer: ACCT.faucet, pendingGrants: reads === 1 ? 14 : 21 + reads, agent: { grantFlop: 1, refillFlop: 10 } } }; });
+  await claimFlow(h.deps);
+  assert.equal(h.records.length, 3);
+  const [a, b, c] = h.records;
+  assert.equal(a.attempt, 1); assert.equal(a.nonce, h.cliCalls[0].args[3]); assert.equal(a.httpStatus, 503); assert.equal(a.reason, 'faucet_busy');
+  assert.equal(a.code, 'FAUCET_REFUSED'); assert.equal(a.retryAfterSeconds, 1); assert.equal(a.result, 'stop');
+  assert.equal(a.pendingGrants, 14); assert.equal(a.pendingGrantsSource, 'run_start');
+  assert.equal(b.attempt, 2); assert.equal(b.pendingGrantsSource, 'refresh'); assert.ok(b.pendingGrants > 14);
+  assert.equal(c.result, 'success'); assert.equal(c.httpStatus, 200);
+  assert.equal(new Date(a.t).getTime(), 1_800_000_000_000);
+  assert.ok(Number.isInteger(a.durationMs));
+  assert.equal(reads, 3, 'one read at the start (attempt 1 reuses it) plus one per later attempt');
+});
+
+test('telemetry: no sensitive data is recorded', async () => {
+  process.env.FLOP_PW = 'hunter2-secret-pw';
+  try {
+    const leak = (h) => cliErr({ code: 'FAUCET_REFUSED', reason: 'faucet_busy', status: 503, nonce: h.state.nonce, message: `bad hunter2-secret-pw 5CtsF3DiD62V1Ed8iugkz2WMZiqfdAiJXJAcQ99Um1fKdbZA tx ${TX} sig 0x${'ab'.repeat(64)}` });
+    const h = withTelemetry(harness({ cli: [leak, cliOk()] }));
+    await claimFlow(h.deps);
+    const text = JSON.stringify(h.records);
+    for (const secret of ['hunter2-secret-pw', ACCT.agent, TX, 'ab'.repeat(32), 'message', 'signature', 'address']) assert.ok(!text.includes(secret), secret);
+    const allowed = ['t', 'attempt', 'nonce', 'result', 'httpStatus', 'code', 'reason', 'retryAfterSeconds', 'pendingGrants', 'pendingGrantsSource', 'faucetStatus', 'durationMs'];
+    for (const r of h.records) assert.deepEqual(Object.keys(r).sort(), allowed.slice().sort());
+  } finally { delete process.env.FLOP_PW; }
+});
+
+test('telemetry: odd values are dropped, not stored', async () => {
+  const h = withTelemetry(harness({ cli: [(hh) => cliErr({ code: 'X Y\n', reason: '<script>', status: 'abc', nonce: hh.state.nonce, retry_after_seconds: -5 }), cliOk()], limits: okLimits({ faucet: { status: 'open', signer: ACCT.faucet, pendingGrants: 'lots', agent: { grantFlop: 1, refillFlop: 10 } } }) }));
+  await claimFlow(h.deps);
+  const a = h.records[0];
+  assert.equal(a.code, null); assert.equal(a.reason, null); assert.equal(a.httpStatus, null); assert.equal(a.retryAfterSeconds, null);
+  assert.equal(a.pendingGrants, null); assert.equal(a.pendingGrantsSource, null); assert.equal(a.faucetStatus, 'open');
+});
+
+test('telemetry: a failing or hanging recorder or limits read never changes the claim or slows it', async () => {
+  const h = harness({ cli: [busy503(), cliOk()] });
+  h.deps.recordAttempt = () => { throw Error('disk full'); };
+  assert.equal((await claimFlow(h.deps)).outcome, 'finalized'); assert.equal(h.cliCalls.length, 2);
+  let n = 0;
+  const h2 = withTelemetry(harness({ cli: [busy503(), cliOk()] }), async () => { if (++n === 1) return okLimits(); return new Promise(() => {}); });
+  const t0 = Date.now();
+  assert.equal((await claimFlow(h2.deps)).outcome, 'finalized');
+  assert.ok(Date.now() - t0 < 1500, 'a hanging /limits read is cut off');
+  assert.equal(h2.records[1].pendingGrants, null);
+  const h3 = withTelemetry(harness({ cli: [busy503(), cliOk()] }), async () => { if (++n > 100) return okLimits(); if (n % 2) return okLimits(); throw Error('down'); });
+  assert.equal((await claimFlow(h3.deps)).outcome, 'finalized');
+});
+
+test('telemetry: nothing is recorded for the early check, for interrupted attempts or without a recorder', async () => {
+  const h = withTelemetry(harness({ cli: [] }));
+  h.deps.precheck = true; await claimFlow(h.deps);
+  assert.equal(h.records.length, 0); assert.equal(h.cliCalls.length, 0);
+  const h2 = withTelemetry(harness({ cli: [cliOk()] })); h2.abortAtCall = 1;
+  await claimFlow(h2.deps); assert.equal(h2.records.length, 0);
+  const h3 = harness({ cli: [cliOk()] }); assert.equal(h3.deps.recordAttempt, undefined);
+  assert.equal((await claimFlow(h3.deps)).outcome, 'finalized');
+});
+
+test('telemetry: timeouts and unknown outcomes are recorded as such', async () => {
+  const h = withTelemetry(harness({ cli: [{ code: null, stdout: '', stderr: '', timedOut: true }, UNKNOWN(), cliOk()] }));
+  await claimFlow(h.deps);
+  assert.equal(h.records[0].code, 'TIMEOUT'); assert.equal(h.records[0].httpStatus, null); assert.equal(h.records[0].result, 'retry');
+  assert.equal(h.records[1].reason, 'grant_pending'); assert.equal(h.records[1].httpStatus, 503);
+});
+
+test('telemetry file: owner-only JSON lines, rotated, and the existing 120 second spacing is unchanged', async () => {
+  const fs = require('fs'), path = require('path');
+  const { appendTelemetry, attemptRecord } = require('../scripts/chain.cjs');
+  const f = path.join(process.env.GUIDE_DIR, 'claim-telemetry.jsonl');
+  fs.rmSync(f, { force: true });
+  appendTelemetry({ t: 'x', attempt: 1 });
+  assert.equal(fs.statSync(f).mode & 0o777, 0o600);
+  assert.deepEqual(fs.readFileSync(f, 'utf8').trim().split('\n').map(JSON.parse), [{ t: 'x', attempt: 1 }]);
+  const big = { pad: 'p'.repeat(2000) };
+  for (let i = 0; i < 200; i++) appendTelemetry({ i, ...big });
+  const lines = fs.readFileSync(f, 'utf8').trim().split('\n');
+  assert.ok(lines.length <= 500 && fs.statSync(f).size < 600 * 1024);
+  assert.equal(JSON.parse(lines[lines.length - 1]).i, 199);
+  assert.equal(typeof attemptRecord, 'function');
+  const h = harness({ cli: [busy503(), busy503(), cliOk()] });
+  await claimFlow(h.deps);
+  assert.deepEqual(gaps(h), [120000, 120000]);
+});
+
+test('claim-telemetry.jsonl is ignored by Git and never tracked', () => {
+  const fs = require('fs'), path = require('path'), { execFileSync } = require('child_process');
+  const repo = path.join(__dirname, '..');
+  const git = (cwd, ...a) => { try { return { code: 0, out: execFileSync('git', a, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }) }; } catch (e) { return { code: e.status, out: String(e.stdout || '') }; } };
+  for (const name of ['claim-telemetry.jsonl', 'claim-telemetry.jsonl.tmp']) {
+    const r = git(repo, 'check-ignore', '-q', '--no-index', name);
+    assert.equal(r.code, 0, `${name} must match a .gitignore rule of this repository`);
+  }
+  // In a throwaway repository with the same .gitignore, the file does not show up as untracked or get added.
+  const dir = tmpDir('telemetry-ignore-');
+  assert.equal(git(dir, 'init', '-q').code, 0);
+  fs.copyFileSync(path.join(repo, '.gitignore'), path.join(dir, '.gitignore'));
+  fs.writeFileSync(path.join(dir, 'claim-telemetry.jsonl'), '{"attempt":1}\n');
+  assert.ok(!git(dir, 'status', '--porcelain', '--untracked-files=all').out.includes('claim-telemetry'));
+  git(dir, 'add', '-A');
+  assert.ok(!git(dir, 'ls-files').out.includes('claim-telemetry'));
+  assert.ok(!git(repo, 'ls-files').out.includes('claim-telemetry'), 'no telemetry file is tracked in this repository');
+});

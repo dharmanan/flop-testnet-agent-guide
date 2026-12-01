@@ -18,3 +18,5 @@ last-session.json
 plan.json
 recover.json
 operation.lock
+claim-telemetry.jsonl
+claim-telemetry.jsonl.tmp

@@ -222,6 +222,62 @@ const CLAIM_CLI_TIMEOUT = 150000;
 const FINALITY_WAIT = 180000;
 const FINALITY_POLL = 6000;
 const REFUSED_NOTHING_PAID = ['transfer_failed', 'transfer_preparation_failed'];
+const BUSY_DETAILS = 'FAUCET_REFUSED, faucet_busy, HTTP 503';
+const NONCE_REUSED_DETAILS = 'FAUCET_REFUSED, nonce_reused, HTTP 409';
+
+// The next nonce after a definite refusal that paid nothing: above the refused one, never below the clock, and above
+// the floor that a nonce_reused answer named. Returns null when no 19-digit nonce fits.
+function nextClaimNonce(previous, floor, nowMs) {
+  let next = BigInt(previous) + 1n;
+  if (BigInt(nowMs) > next) next = BigInt(nowMs);
+  if (floor !== null && floor !== undefined && floor !== '' && BigInt(floor) + 1n > next) next = BigInt(floor) + 1n;
+  const text = next.toString();
+  return text.length <= 19 ? text : null;
+}
+// A floor from a nonce_reused answer is only usable when it is consistent: the refused nonce must not be above it,
+// and floor + 1 must still fit into 19 digits. No floor at all is fine (the next nonce is then just higher).
+function usableNonceFloor(nonce, floor) {
+  if (floor === null || floor === undefined || floor === '') return true;
+  if (!/^\d{1,19}$/.test(String(floor))) return false;
+  return BigInt(floor) >= BigInt(nonce) && (BigInt(floor) + 1n).toString().length <= 19;
+}
+
+// Telemetry of faucet attempts: one JSON line per attempt in claim-telemetry.jsonl (owner-only, last 500 lines kept).
+// It holds only numbers and short codes: no wallet address, signature, password, transaction hash or free text.
+const TELEMETRY_FILE = 'claim-telemetry.jsonl';
+const TELEMETRY_MAX_BYTES = 256 * 1024;
+const TELEMETRY_KEEP_LINES = 500;
+const TELEMETRY_LIMITS_TIMEOUT = 2000;
+const codeOnly = (v) => (typeof v === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(v) ? v : null);
+const countOnly = (v, max) => { const n = Number(v); return v !== null && v !== '' && v !== undefined && Number.isFinite(n) && n >= 0 && n <= max ? Math.floor(n) : null; };
+function attemptRecord({ r, c, now, attempt, nonce, pendingGrants, pendingSource, faucetStatus, durationMs }) {
+  const e = (r.code === 0 ? null : parseCliJson(r.stderr, r.stdout)) || {};
+  return {
+    t: iso(now), attempt, nonce: /^\d{1,19}$/.test(String(nonce)) ? String(nonce) : null, result: codeOnly(c.kind),
+    httpStatus: r.timedOut ? null : (c.kind === 'success' ? 200 : countOnly(e.status, 599)),
+    code: r.timedOut ? 'TIMEOUT' : codeOnly(e.code), reason: codeOnly(e.reason),
+    retryAfterSeconds: countOnly(e.retry_after_seconds, 1e7),
+    pendingGrants: countOnly(pendingGrants, 1e9), pendingGrantsSource: countOnly(pendingGrants, 1e9) === null ? null : pendingSource,
+    faucetStatus: codeOnly(faucetStatus), durationMs: countOnly(durationMs, 1e9),
+  };
+}
+function appendTelemetry(rec) {
+  const f = file(TELEMETRY_FILE);
+  fs.appendFileSync(f, JSON.stringify(rec) + '\n', { mode: 0o600 });
+  if (fs.statSync(f).size > TELEMETRY_MAX_BYTES) {
+    const lines = fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).slice(-TELEMETRY_KEEP_LINES);
+    const tmp = f + '.tmp';
+    fs.writeFileSync(tmp, lines.join('\n') + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, f);
+  }
+}
+// A best-effort /limits read that runs next to the CLI call and never waits longer than the timeout.
+function boundedLimits(d) {
+  let timer;
+  const read = Promise.resolve().then(() => d.fetchLimits()).catch(() => null);
+  const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(null), d.telemetryLimitsTimeout ?? TELEMETRY_LIMITS_TIMEOUT); });
+  return Promise.race([read, timeout]).finally(() => clearTimeout(timer));
+}
 
 // What each faucet restriction means, so the wait is never shown without its reason.
 const LIMIT_WHY = {
@@ -287,6 +343,15 @@ function classifyClaim(r, now = Date.now()) {
   if (reason === 'agent_daily_cap') return stop('keep', 'This wallet reached the per wallet limit of the faucet. Nothing was paid.', LIMIT_WHY.agent_daily_cap, 'agent_daily_cap');
   if (reason === 'ip_cooldown') return stop('keep', 'The faucet is not accepting requests from your IP address right now. Nothing was paid.', LIMIT_WHY.ip_cooldown, 'ip_cooldown');
   if (rate) return stop('keep', 'The faucet rate limit applies right now. Nothing was paid.', LIMIT_WHY.rate_unknown, 'rate_unknown');
+  // Only a 409 that says the nonce was used is a nonce_reused refusal. Any other 409 keeps the generic stop below, and
+  // no new nonce is ever made for it. The floor comes from the faucet's own sentence ("sign a nonce greater than N").
+  if (e.status === 409 && (reason === 'nonce_reused' || /nonce already used/i.test(rawMessage))) {
+    const floor = /greater than (\d{1,19})(?!\d)/i.exec(rawMessage);
+    if (code === 'FAUCET_REFUSED' && /^\d{1,19}$/.test(String(e.nonce || ''))) {
+      return { ...stop('refuse', 'The faucet says this nonce was already used. Nothing was paid.'), details: NONCE_REUSED_DETAILS, refusalNonce: String(e.nonce), nonceReused: true, nonceFloor: floor ? floor[1] : null };
+    }
+    return stop('keep', 'The faucet says a nonce was already used, but the answer is incomplete. No new nonce is created.');
+  }
   if (REFUSED_NOTHING_PAID.includes(reason) && code === 'FAUCET_REFUSED' && /^\d{1,19}$/.test(String(e.nonce || ''))) return { ...stop('refuse', 'The faucet says this claim failed and nothing was paid.'), refusalNonce: String(e.nonce) };
   if (reason === 'faucet_busy' && code === 'FAUCET_REFUSED' && e.status >= 500 && /^\d{1,19}$/.test(String(e.nonce || ''))) return { ...stop('refuse', 'The CLI reports a definite unpaid faucet_busy refusal.'), refusalNonce: String(e.nonce) };
   if (reason === 'faucet_busy') return retryable('The faucet answer is unclear. The same nonce will be reconciled.');
@@ -422,7 +487,7 @@ async function claimFlow(d) {
   } else {
     const definiteBusyRefusal =
       st.status === 'refused' &&
-      st.lastReason === 'FAUCET_REFUSED, faucet_busy, HTTP 503' &&
+      (st.lastReason === BUSY_DETAILS || st.lastReason === NONCE_REUSED_DETAILS) &&
       st.waitKind === 'refused' &&
       st.everUncertain !== true &&
       !st.txHash &&
@@ -468,8 +533,13 @@ async function claimFlow(d) {
     return outcome('ready', 0);
   }
   if (!resuming) {
-    nonce = String(st.status === 'refused' && /^\d{1,19}$/.test(String(st.nonce || '')) ? (BigInt(st.nonce) + 1n > BigInt(d.now()) ? BigInt(st.nonce) + 1n : BigInt(d.now())) : BigInt(d.now()));
-    if (nonce.length > 19) throw Error('No higher 19-digit nonce is available.');
+    if (st.status === 'refused' && /^\d{1,19}$/.test(String(st.nonce || ''))) {
+      const floor = st.refusalKind === 'nonce_reused' ? st.nonceFloor : null;
+      nonce = usableNonceFloor(st.nonce, floor) ? nextClaimNonce(st.nonce, floor, d.now()) : null;
+    } else {
+      nonce = String(BigInt(d.now()));
+    }
+    if (!nonce) throw Error('No higher 19-digit nonce is available.');
     const history = [...(st.history || []), ...(st.nonce ? [{ nonce: st.nonce, status: st.status, txHash: st.txHash, startedAt: st.startedAt, archivedAt: iso(d.now()) }] : [])].slice(-20);
     d.state = { status: 'pending', nonce, baseline: lastBal.latest.toString(), baselineBlock: lastBal.block, attempts: 0, burstDone: false, notBefore: 0, startedAt: iso(d.now()), history };
     d.writeState(d.state);
@@ -484,18 +554,20 @@ async function claimFlow(d) {
       if (left > 0) await waitFor(left);
       if (d.signal?.aborted) return interrupted();
       if (d.state.status === 'refused' &&
-          d.state.lastReason === 'FAUCET_REFUSED, faucet_busy, HTTP 503' &&
+          (d.state.lastReason === BUSY_DETAILS || d.state.lastReason === NONCE_REUSED_DETAILS) &&
           !d.state.everUncertain && !d.state.txHash) {
         const previousNonce = nonce;
-        const next = BigInt(previousNonce) + 1n;
-        nonce = String(next > BigInt(d.now()) ? next : BigInt(d.now()));
+        const floor = d.state.refusalKind === 'nonce_reused' ? d.state.nonceFloor : null;
+        const higher = usableNonceFloor(previousNonce, floor) ? nextClaimNonce(previousNonce, floor, d.now()) : null;
+        if (!higher) { say('No usable higher 19-digit nonce is available. No new request was sent. The claim record is kept.'); return outcome('stopped', 1); }
+        nonce = higher;
         const history = [...(d.state.history || []), {
           nonce: previousNonce,
           status: 'refused',
           archivedAt: iso(d.now())
         }].slice(-20);
         save({ status: 'pending', nonce, history,
-          proofCheckpoint: null, proofKey: null });
+          proofCheckpoint: null, proofKey: null, refusalKind: undefined, nonceFloor: undefined });
       } else {
         const found = await checkBeforeAttempt();
         if (found?.interrupted || d.signal?.aborted) return interrupted();
@@ -508,9 +580,26 @@ async function claimFlow(d) {
     save({ attempts: number, lastAttemptAt: iso(d.now()), notBefore: d.now() + (single || number >= CLAIM_MAX_ATTEMPTS ? CLAIM_COOLDOWN : CLAIM_MIN_WAIT), waitKind: single || number >= CLAIM_MAX_ATTEMPTS ? 'uncertain' : 'between', waitSource: 'guide' });
     say(single ? `One attempt (attempt ${number} for this claim) with nonce ${nonce}...` : `Attempt ${number} of ${CLAIM_MAX_ATTEMPTS} with nonce ${nonce}...`);
     sentRequest = true;
+    // Telemetry reuses the /limits read from the start of this run for the first attempt. Later attempts read it again
+    // next to the CLI call, so nothing waits for it, and a slow or failed read only leaves the field empty.
+    const sentAt = d.now();
+    const refresh = i > 0 && d.recordAttempt ? boundedLimits(d) : null;
     const r = await d.runCli(['faucet', 'request', '--nonce', nonce, '--json']);
     const c = classifyClaim(r, d.now());
-    if (c.refusalNonce && (c.refusalNonce !== nonce || d.state.everUncertain || (resuming && st.everUncertain === undefined && (Number(st.attempts) || 0) > 0))) { c.kind = 'retry'; c.text = 'A previous or mismatched outcome is uncertain; the same nonce must be reconciled.'; }
+    if (c.refusalNonce && (c.refusalNonce !== nonce || d.state.everUncertain || (resuming && st.everUncertain === undefined && (Number(st.attempts) || 0) > 0))) {
+      c.kind = 'retry';
+      c.text = c.nonceReused
+        ? 'The faucet says a nonce was already used, but an earlier request of this claim has an uncertain result and may have been accepted. The same nonce is reconciled; no new nonce is created.'
+        : 'A previous or mismatched outcome is uncertain; the same nonce must be reconciled.';
+      c.nonceReused = false;
+    }
+    if (d.recordAttempt && c.kind !== 'interrupted' && !d.signal?.aborted) {
+      const fresh = refresh ? await refresh : null;
+      const src = fresh?.faucet ? fresh : limits;
+      try {
+        d.recordAttempt(attemptRecord({ r, c, now: sentAt, attempt: number, nonce, pendingGrants: src?.faucet?.pendingGrants, pendingSource: fresh?.faucet ? 'refresh' : 'run_start', faucetStatus: src?.faucet?.status, durationMs: d.now() - sentAt }));
+      } catch { /* telemetry must never change the claim */ }
+    }
 
     if (c.kind === 'success') {
       say(`The faucet answered: ${clean(c.ok.amount, 20)} FLOP, its own transfer status: ${clean(c.ok.transfer || 'unconfirmed', 20)}, tx ${c.ok.tx_hash}`);
@@ -528,6 +617,7 @@ async function claimFlow(d) {
         ...(c.keep === 'refuse' ? { status: 'refused' } : {}),
         notBefore: until, lastReason: c.details, burstDone: true,
         waitKind: c.keep === 'refuse' ? 'refused' : 'limit', waitSource: c.serverWait ? 'server' : 'guide', limit: c.limit,
+        refusalKind: c.nonceReused ? 'nonce_reused' : undefined, nonceFloor: c.nonceReused ? c.nonceFloor : undefined,
       });
       say('Claim not completed.');
       say(c.text);
@@ -539,13 +629,17 @@ async function claimFlow(d) {
           ? `The faucet asks you to wait ${Math.ceil(c.serverWait / 60000)} minutes.`
           : 'The faucet did not say how long to wait, so the time below is only this guide\'s own minimum, not a time promised by the faucet.');
       }
-      if (c.keep === 'refuse' &&
-          c.details === 'FAUCET_REFUSED, faucet_busy, HTTP 503' &&
+      if (c.nonceReused && !usableNonceFloor(nonce, c.nonceFloor)) {
+        say('The nonce floor in the faucet answer does not fit this claim, so no new nonce is created automatically.');
+      } else if (c.keep === 'refuse' &&
+          (c.details === BUSY_DETAILS || c.nonceReused) &&
           c.refusalNonce === nonce &&
           !d.state.everUncertain &&
           i < planned - 1 &&
           waitMs <= CLAIM_MAX_AUTO_WAIT) {
-        say('Faucet queue full. Nothing was paid. The next attempt will use a higher nonce.');
+        say(c.nonceReused
+          ? `The faucet says this nonce was already used. Nothing was paid. The next attempt will use a higher nonce${c.nonceFloor ? ' (above ' + clean(c.nonceFloor, 20) + ')' : ''}.`
+          : 'Faucet queue full. Nothing was paid. The next attempt will use a higher nonce.');
         continue;
       }
       say(c.keep === 'refuse'
@@ -604,6 +698,7 @@ const claimDeps = (addr, stop, args) => ({
   sleep: sleepWithDots,
   readState: () => readJson('claim.json'),
   writeState: (v) => writeJson('claim.json', v),
+  recordAttempt: appendTelemetry,
   fetchLimits: async () => { const r = await fetchJson(FAUCET + '/limits', 'The faucet'); if (!r.ok || !r.json) throw Error('no limits'); return r.json; },
   withClaimApi: (fn) => withApi(fn, stop.signal),
   getBalance: (api) => api ? abortable(balances(api, addr), stop.signal) : withApi((a) => abortable(balances(a, addr), stop.signal), stop.signal),
@@ -1115,7 +1210,7 @@ if (require.main === module) {
   main().then(() => process.exit(process.exitCode || 0), (e) => { console.error(clean(e.message, 600)); process.exit(1); });
 } else {
   module.exports = {
-    hooks, claimFlow, classifyClaim, claimCheck, waitInfo, plan, execute, inspectSession, statusCommand, recoverPlan, recoverRun, evaluate, verifyTx, verifyCommand,
+    hooks, claimFlow, classifyClaim, appendTelemetry, attemptRecord, nextClaimNonce, claimCheck, waitInfo, plan, execute, inspectSession, statusCommand, recoverPlan, recoverRun, evaluate, verifyTx, verifyCommand,
     createWallet, showLimits, showMiners, forgetClaim, balances, unlock, parseCliJson,
   };
 }
