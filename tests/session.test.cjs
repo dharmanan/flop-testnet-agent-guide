@@ -566,3 +566,301 @@ test('an unfinalized closed channel cannot unblock another payment', async () =>
   const report = await CH.channelReport(api, CH_ID, ADDR, { from: 1000 });
   assert.equal(report.state, 'Open');
 });
+
+// ---- fast checks after a failed run, the RPC wait, chosen miners, staged output and the miner list ----
+
+const rpcLog = () => (exists('cli-rpc.log') ? fs.readFileSync(path.join(D, 'cli-rpc.log'), 'utf8').trim().split('\n') : []);
+const RPC_FAIL = 'RPC unreachable: could not connect to wss://testnet.flop.network: RPC unreachable: connection to wss://testnet.flop.network timed out after 10 seconds';
+
+test('execute: the CLI gets a longer RPC wait than its 10 second default, only for the session', async () => {
+  reset();
+  chain.jumpAfterReads(2, 5000);
+  await startSession();
+  process.env.FAKE_CHANNEL = ''; process.env.FAKE_MESSAGE = RPC_FAIL;
+  queue('session-402');
+  const out = await capture(() => c.execute());
+  assert.deepEqual(rpcLog(), ['RPCT=45000']);
+  assert.match(out, /waits up to 45 seconds for the RPC/);
+  assert.match(out, /could not reach the FLOP Testnet RPC in time/); assert.match(out, /never from "channel: null" alone/);
+  process.env.GUIDE_RPC_TIMEOUT_MS = '90000';
+  try {
+    reset(); chain.jumpAfterReads(2, 5000);
+    await startSession(); queue('session-402');
+    await capture(() => c.execute());
+    assert.deepEqual(rpcLog(), ['RPCT=90000']);
+    process.env.GUIDE_RPC_TIMEOUT_MS = '12';
+    reset(); await startSession();
+    await assert.rejects(c.execute(), /GUIDE_RPC_TIMEOUT_MS/); assert.equal(cliCalls().length, 0, 'an invalid value stops before anything is spent');
+  } finally { delete process.env.GUIDE_RPC_TIMEOUT_MS; }
+});
+
+test('the faucet claim never changes the CLI RPC wait', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'chain.cjs'), 'utf8');
+  const claim = src.slice(src.indexOf('async function claim(args'), src.indexOf('// Marks an unfinished claim'));
+  assert.ok(claim.includes('runCli:') && !/FLOP_RPC_TIMEOUT_MS|cliRpcTimeoutMs/.test(claim));
+  assert.equal((src.match(/FLOP_RPC_TIMEOUT_MS/g) || []).length >= 2, true);
+});
+
+test('execute shows each stage, and saves the nonce the run started with', async () => {
+  reset();
+  chain.setNonces(ADDR, [[0, 7]]);
+  chain.jumpAfterReads(2, 5000);
+  await startSession();
+  process.env.FAKE_CHANNEL = ''; process.env.FAKE_MESSAGE = RPC_FAIL;
+  queue('session-402');
+  const out = await capture(() => c.execute());
+  for (const re of [/\[1\/7\] Checking the wallet password/, /\[2\/7\] Reading the wallet balance/, /Connecting to the FLOP Testnet RPC/, /Connected to the RPC \(/, /\[3\/7\] Re-checking the miner/,
+    /\[4\/7\] Opening a payment channel/, /\[5\/7\] No new channel is opened automatically/]) assert.match(out, re);
+  assert.match(out, /^\[\d\d:\d\d:\d\d\] /m);
+  assert.equal(state('session.json').startNonce, 7);
+});
+
+test('after a failed run with no channel, the wallet nonce settles the question without scanning blocks', async () => {
+  reset();
+  chain.setNonces(ADDR, [[0, 0]]);
+  chain.jumpAfterReads(2, 1000);
+  await startSession();
+  process.env.FAKE_CHANNEL = ''; process.env.FAKE_MESSAGE = RPC_FAIL;
+  queue('session-402');
+  const first = await capture(() => c.execute());
+  assert.match(first, /late one is still possible for about 90 more blocks/, 'counted from the best block (1010) at the end of the run, not from the finalized one');
+  assert.equal(state('session.json').finishedBlock, 1000); assert.equal(state('session.json').finishedHead, 1010); assert.equal(state('session.json').startAlive, true);
+  assert.equal(state('session.json').status, 'uncertain'); assert.equal(chain.stats.events, 0);
+  const early = await capture(() => c.plan());
+  assert.equal(exists('plan.json'), false, 'no new payment while a late inclusion is still possible');
+  chain.jump = null; chain.fin = 1100; chain.head = 1110;
+  const status = await capture(() => c.statusCommand());
+  assert.match(status, /No channel was opened/); assert.match(status, /not from the CLI answer or the balance/);
+  assert.equal(state('session.json').status, 'uncertain', 'status stays read only');
+  const again = await capture(() => c.plan());
+  assert.ok(exists('plan.json'), again);
+  assert.equal(state('session.json').status, 'not_opened');
+  assert.deepEqual(state('session.json').proof.nonceNow, 0); assert.equal(state('session.json').proof.method, 'account-nonce');
+  assert.equal(chain.stats.events, 0, 'not one block was scanned for events'); assert.equal(early.includes('does not prove'), false);
+  assert.equal(cliCalls().length, 1);
+});
+
+test('after a failed run, a transaction still waiting in the pool keeps the payment blocked', async () => {
+  reset();
+  chain.setNonces(ADDR, [[0, 0]]); chain.setNextIndex(ADDR, 1);
+  chain.jumpAfterReads(2, 1000);
+  await startSession();
+  process.env.FAKE_CHANNEL = ''; process.env.FAKE_MESSAGE = RPC_FAIL; queue('session-402');
+  await capture(() => c.execute());
+  chain.jump = null; chain.fin = 1100; chain.head = 1110;
+  const out = await capture(() => c.plan());
+  assert.match(out, /still waiting to be included/); assert.equal(exists('plan.json'), false); assert.equal(state('session.json').status, 'uncertain');
+});
+
+test('after a failed run, a channel that the wallet nonce shows is found without a block scan', async () => {
+  reset();
+  chain.setNonces(ADDR, [[0, 0], [992, 1]]);
+  chain.jumpAfterReads(2, 1000);
+  openedChannel({ state: { pendingAck: { ackDeadline: 1592 } } });
+  await startSession();
+  process.env.FAKE_CHANNEL = ''; process.env.FAKE_MESSAGE = RPC_FAIL; queue('session-402');
+  const out = await capture(() => c.execute());
+  assert.match(out, new RegExp('Channel ' + CH_ID)); assert.match(out, /Do not start another session/);
+  assert.doesNotMatch(out, /Looking for channels opened by your wallet in blocks/);
+  assert.equal(state('session.json').status, 'uncertain'); assert.equal(state('session.json').channel, CH_ID);
+  const again = await capture(() => c.plan());
+  assert.equal(exists('plan.json'), false); assert.match(again, /Do not start another session/);
+});
+
+test('when the nonce cannot be read, the slow scan is the fallback and it says so', async () => {
+  reset();
+  chain.jumpAfterReads(2, 5000);
+  await startSession(); queue('session-nochannel');
+  const out = await capture(() => c.execute());
+  assert.match(out, /fast check could not be completed/); assert.match(out, /Falling back to reading blocks one by one/);
+  assert.match(out, /Looking for channels opened by your wallet/); assert.equal(state('session.json').status, 'uncertain');
+});
+
+test('a session record saved before the nonce was recorded is still checked from the historical state', async () => {
+  reset();
+  chain.setNonces(ADDR, [[0, 0]]);
+  chain.fin = 5000; chain.head = 5010;
+  putState('session.json', { status: 'uncertain', startBlock: 4000, finishedBlock: 4080, channel: null, error: RPC_FAIL });
+  const out = await capture(() => c.plan());
+  assert.ok(exists('plan.json'), out); assert.equal(state('session.json').status, 'not_opened');
+});
+
+test('run with a chosen miner: only that miner is planned, every check stays, nobody replaces it', async () => {
+  reset({ tm: [tmEntry(), tmEntry({ miner: ACCT.tmMiner2, endpoint: 'https://edge-19.f.tensormesh.app' })] });
+  for (let i = 0; i < 5; i++) {
+    fs.rmSync(path.join(D, 'plan.json'), { force: true });
+    const out = await capture(() => c.plan(['qwen/qwen3-14b', '--miner', ACCT.tmMiner2, '--endpoint', 'https://edge-19.f.tensormesh.app']));
+    const p = state('plan.json');
+    assert.equal(p.miner, ACCT.tmMiner2); assert.equal(p.endpoint, 'https://edge-19.f.tensormesh.app');
+    assert.match(out, /chosen by you/); assert.match(out, /Checking the miner you chose/); assert.match(out, /registered, active and calibrated/);
+    assert.match(out, new RegExp('Next: bash scripts/agent.sh run qwen/qwen3-14b --miner ' + ACCT.tmMiner2));
+  }
+  reset({ tm: [tmEntry()] });
+  chain.miners.get(ACCT.tmMiner).isActive = false;
+  const out = await capture(() => c.plan(['--miner', ACCT.tmMiner]));
+  assert.equal(exists('plan.json'), false); assert.match(out, /did not pass the checks/); assert.match(out, /not active on chain/); assert.match(out, /No other miner was used instead/);
+  assert.equal(process.exitCode, 2);
+  reset({ tm: [tmEntry()] });
+  const unknown = await capture(() => c.plan(['--miner', ACCT.other]));
+  assert.equal(exists('plan.json'), false); assert.match(unknown, /not in the lists/);
+  await assert.rejects(c.plan(['--miner', 'nonsense']), /not a valid FLOP address/);
+});
+
+test('the TensorMesh miner that worked before can be chosen with its endpoint and model', async () => {
+  reset();
+  const out = await capture(() => c.plan(['qwen/qwen3-14b', '--miner', '5FCWtR2RoEmTdgbuapEoJd9bjwL6o5Sj1qSUN1c5T8twonuC', '--endpoint', 'https://edge-18.f.tensormesh.app']));
+  const p = state('plan.json');
+  assert.equal(p.model, 'qwen/qwen3-14b'); assert.equal(p.miner, ACCT.tmMiner); assert.equal(p.endpoint, 'https://edge-18.f.tensormesh.app'); assert.equal(p.modelHash, MODEL14);
+  reset({ tm: [tmEntry({ minEscrowFlop: '2' })] });
+  await capture(() => c.plan(['qwen/qwen3-14b', '--miner', ACCT.tmMiner]));
+  assert.equal(exists('plan.json'), false, 'a miner that now asks for more than the balance allows is refused');
+  assert.ok(out.includes('Miner:'));
+});
+
+test('execute still re-checks a chosen miner against fresh lists before spending', async () => {
+  reset();
+  await capture(() => c.plan(['--miner', ACCT.tmMiner]));
+  assert.ok(exists('plan.json'));
+  http = fakeHttp({ [URL_TM]: () => tmBody([]) });
+  c.hooks.fetchJson = http;
+  process.env.GUIDE_PROMPT = 'Say hello';
+  await assert.rejects(c.execute(), /no longer listed as ready/); assert.equal(cliCalls().length, 0);
+});
+
+test('miners: the list says what the balance allows, names the miners and gives the next command', async () => {
+  reset();
+  const out = await capture(() => c.showMiners([]));
+  assert.match(out, /Your balance: 1 FLOP \(finalized\)/);
+  assert.match(out, /Starter session \(escrow 0\.9 FLOP\): available/); assert.match(out, /Regular session \(escrow 3\.5 FLOP or more\): not yet, needs at least 3\.55 FLOP/);
+  assert.match(out, /qwen\/qwen3-14b: 1 ready, smallest escrow 0\.9 FLOP, 1 usable with your balance/);
+  assert.match(out, new RegExp(ACCT.tmMiner + '  min 0\\.9 FLOP  OK: usable now, escrow 0\\.9 FLOP'));
+  assert.match(out, new RegExp('choose it: bash scripts/agent.sh run qwen/qwen3-14b --miner ' + ACCT.tmMiner));
+  assert.match(out, /qwen\/qwen3-8b +m2 .*no: needs at least 3\.55 FLOP, you have 1/);
+  assert.match(out, /Next step:/); assert.match(out, /nothing is spent until you type YES/);
+  assert.match(out, /^\[\d\d:\d\d:\d\d\] Reading the miner lists/m);
+  assert.equal(cliCalls().length, 0);
+});
+
+test('miners: a low balance points to the claim, a rich one can use more, --all lists every miner', async () => {
+  reset({ balance: '0.2' });
+  assert.match(await capture(() => c.showMiners([])), /not yet, needs at least 0\.95 FLOP[\s\S]*Run: bash scripts\/agent\.sh claim/);
+  const six = [ACCT.tmMiner, ACCT.tmMiner2, ACCT.tyMiner, ACCT.other, ACCT.agent, ACCT.faucet];
+  reset({ balance: '5', tm: six.map((miner, i) => tmEntry({ miner, endpoint: `https://edge-${i}.f.tensormesh.app`, minEscrowFlop: String(1 + i / 10) })) });
+  const some = await capture(() => c.showMiners([]));
+  assert.match(some, /Regular session .*: available/); assert.match(some, /\.\.\. 1 more \(bash scripts\/agent\.sh miners --all\)/);
+  assert.doesNotMatch(some, /edge-5 /);
+  assert.match(await capture(() => c.showMiners(['--all'])), /edge-5 /);
+});
+
+test('miners: without a wallet or when the RPC fails the list still works and says why there is no balance', async () => {
+  reset();
+  c.hooks.connect = async () => { throw Error('Cannot reach the FLOP Testnet RPC right now.'); };
+  const down = await capture(() => c.showMiners([]));
+  assert.match(down, /The balance could not be read right now/); assert.match(down, /qwen\/qwen3-14b: 1 ready/); assert.doesNotMatch(down, /usable with your balance/);
+  assert.match(down, /Run: bash scripts\/agent\.sh run {3}\(it picks a miner/);
+  const w = path.join(D, 'wallet.json'), moved = w + '.moved';
+  fs.renameSync(w, moved);
+  try { assert.match(await capture(() => c.showMiners([])), /No wallet yet/); } finally { fs.renameSync(moved, w); }
+});
+
+test('verify: the explorer says where the settlement is, the RPC still has to confirm it', async () => {
+  const block = 450001;
+  const build = () => {
+    reset(); chain.fin = 450100; chain.head = 450110;
+    chain.setChannel(CH_ID, channelJson({ openedAt: 449000, state: { closed: null } }));
+    chain.extrinsic(block, SETTLE_TX);
+    for (const [s, m, d] of [ok, settled, assetsIssued('0.9'), ledgerIssued('0.9')]) chain.event(block, s, m, d, 0);
+  };
+  build();
+  c.hooks.fetchJson = fakeHttp({ 'https://testnet.flopscan.io/api/transactions/': { hash: SETTLE_TX, blockNumber: block } });
+  let r; await capture(async () => { r = await c.verifyTx({ tx: SETTLE_TX, wallet: ADDR, from: 449000, to: 450500 }); });
+  assert.equal(r.verified, true); assert.ok(chain.stats.getBlock <= 3, `${chain.stats.getBlock} block bodies`);
+  build();
+  c.hooks.fetchJson = fakeHttp({ 'https://testnet.flopscan.io/api/transactions/': { hash: SETTLE_TX, blockNumber: 449500 } });
+  await capture(async () => { r = await c.verifyTx({ tx: SETTLE_TX, wallet: ADDR, from: 449000, to: 450500 }); });
+  assert.equal(r.verified, true, 'a wrong hint is ignored and the scan finds the block'); assert.ok(chain.stats.getBlock > 500);
+  build();
+  c.hooks.fetchJson = fakeHttp({ 'https://testnet.flopscan.io/api/transactions/': { hash: hex('b'), blockNumber: block } });
+  await capture(async () => { r = await c.verifyTx({ tx: SETTLE_TX, wallet: ADDR, from: 449000, to: 450500 }); });
+  assert.equal(r.verified, true); assert.ok(chain.stats.getBlock > 500, 'a hint for another hash is ignored');
+});
+
+
+// ---- when the fast check is not safe, the old verification runs ----
+
+const failedRecord = (over = {}) => putState('session.json', { status: 'uncertain', startBlock: 900, finishedBlock: 905, finishedHead: 905, channel: null, error: RPC_FAIL, ...over });
+const lateChannel = (n) => {
+  chain.event(n, 'computeChannel', 'ForceOpenRequested', { channelId: CH_ID, agent: ADDR, miner: ACCT.tmMiner, escrow: human(flop('0.9')), ackDeadline: '1592' }, 1);
+  chain.setChannel(CH_ID, channelJson({ openedAt: n, state: { pendingAck: { ackDeadline: 1592 } } }));
+};
+
+test('a nonce that went down (account reaped and created again) falls back to the slow scan and clears nothing', async () => {
+  reset();
+  chain.fin = 1100; chain.head = 1110;
+  chain.setNonces(ADDR, [[0, 5], [950, 0]]);
+  failedRecord();
+  const out = await capture(() => c.plan());
+  assert.match(out, /removed and created again/); assert.match(out, /Falling back to reading blocks one by one/);
+  assert.match(out, /Looking for channels opened by your wallet/); assert.match(out, /does not prove/);
+  assert.equal(exists('plan.json'), false); assert.equal(state('session.json').status, 'uncertain');
+});
+
+test('a reaped account falls back to the slow scan, and the slow scan still finds a channel the nonce could not show', async () => {
+  reset();
+  chain.fin = 1100; chain.head = 1110;
+  chain.setNonces(ADDR, [[0, 0]]); chain.setLiveness(ADDR, [[0, true], [964, false], [990, true]]);
+  lateChannel(950);
+  failedRecord();
+  const out = await capture(() => c.plan());
+  assert.match(out, /disappeared during the run/); assert.match(out, /Falling back/); assert.match(out, new RegExp('Channel ' + CH_ID));
+  assert.match(out, /Do not start another session/); assert.equal(exists('plan.json'), false); assert.equal(state('session.json').channel, CH_ID);
+});
+
+test('the slow scan reaches 80 blocks past the best block at the end of the run, which can be ahead of the finalized block', async () => {
+  reset();
+  chain.fin = 1100; chain.head = 1110;
+  lateChannel(1000);
+  failedRecord({ finishedBlock: 905, finishedHead: 960 });
+  const found = await capture(() => c.plan());
+  assert.match(found, new RegExp('Channel ' + CH_ID)); assert.equal(exists('plan.json'), false);
+  failedRecord({ finishedBlock: 905, finishedHead: 905 });
+  const missed = await capture(() => c.plan());
+  assert.doesNotMatch(missed, new RegExp('Channel ' + CH_ID), 'a channel after the window of the run is not part of this run');
+});
+
+test('a record without the best block is not cleared early: it gets a lag allowance', async () => {
+  reset();
+  chain.fin = 1000; chain.head = 1010;
+  chain.setNonces(ADDR, [[0, 0]]);
+  failedRecord({ finishedHead: undefined });
+  const out = await capture(() => c.plan());
+  assert.match(out, /late one is still possible for about 385 more blocks/); assert.equal(exists('plan.json'), false);
+  chain.fin = 1400; chain.head = 1410;
+  assert.ok((await capture(() => c.plan())).length > 0); assert.ok(exists('plan.json'));
+});
+
+test('a long run that cannot be sampled safely goes to the slow scan', async () => {
+  reset();
+  chain.fin = 6000; chain.head = 6010;
+  chain.setNonces(ADDR, [[0, 0]]);
+  failedRecord({ startBlock: 900, finishedBlock: 5000, finishedHead: 5000 });
+  const out = await capture(() => c.statusCommand());
+  assert.match(out, /lasted too long to check safely/); assert.match(out, /Falling back/);
+  assert.equal(state('session.json').status, 'uncertain');
+});
+
+test('an unreadable or pruned state is not treated as proof that nothing was signed', async () => {
+  reset();
+  chain.fin = 1100; chain.head = 1110;
+  chain.setNonces(ADDR, [[0, 0]]);
+  failedRecord();
+  const original = c.hooks.connect;
+  c.hooks.connect = async () => { const api = chain.api(); const at = api.at; api.at = async (h) => { const x = await at(h); const account = x.query.system.account; if (Number(String(h).slice(1)) === 900) x.query = { ...x.query, system: { ...x.query.system, account: async () => { throw Error('state discarded'); } } }; else x.query = { ...x.query, system: { ...x.query.system, account } }; return x; }; return api; };
+  try {
+    const out = await capture(() => c.plan());
+    assert.match(out, /state discarded/); assert.match(out, /Falling back/); assert.equal(exists('plan.json'), false); assert.equal(state('session.json').status, 'uncertain');
+  } finally { c.hooks.connect = original; }
+});
+
+// The commands under test set process.exitCode to report a stop; that must not become the exit code of the test run.
+test.after(() => { process.exitCode = undefined; });

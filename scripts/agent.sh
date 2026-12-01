@@ -80,10 +80,10 @@ funded)
   [[ "$CONFIRM" == CONFIRMED ]] || exit 0
   chain funded ;;
 miners)
-  ready; chain miners ;;
+  ready; chain miners "${@:2}" ;;
 run)
   ready; wallet
-  chain plan "${2:-}"
+  chain plan "${@:2}"
   echo
   read -rp 'Your question for the AI (press Enter to use the example): ' PROMPT
   [[ -n "$PROMPT" ]] || PROMPT="$DEFAULT_PROMPT"
@@ -114,6 +114,6 @@ verify)
 example)
   ready; chain example ;;
 *)
-  echo 'Commands: setup | wallet | backup | balance | limits | claim [new] | funded | miners | run [MODEL] | status | recover [CHANNEL_ID] | verify [TX_HASH BLOCK [ADDRESS]] | example'
+  echo 'Commands: setup | wallet | backup | balance | limits | claim [new] | funded | miners [--all] | run [MODEL] [--miner ADDRESS [--endpoint URL]] | status | recover [CHANNEL_ID] | verify [TX_HASH BLOCK [ADDRESS]] | example'
   exit 1 ;;
 esac

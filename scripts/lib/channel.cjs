@@ -48,6 +48,146 @@ async function blockEvents(api, n, pinnedHash, signal) {
   return (await retry(() => at.query.system.events())).map(toPlain);
 }
 
+// Fast evidence about what a wallet signed. It is only used when every assumption below can be checked; anything it
+// cannot check returns 'unknown', and the caller then falls back to the slow block scan.
+//
+// 1. Opening a channel needs the wallet's own signature (the SDK's direct session signs with the owner key, no delegate),
+//    and every included extrinsic raises the signer's account nonce by one.
+// 2. The nonce does NOT always grow. FRAME removes an account that is reaped (total balance below the existential deposit,
+//    nothing keeping it alive) and a re-created account starts again at nonce 0. So the account is read at several blocks
+//    from the start to the end of the window, and a nonce that goes down, or an account that is gone and comes back,
+//    makes the whole check unknown. A reap and re-creation that falls entirely between two samples (SAMPLE_GAP blocks) and
+//    leaves the nonce where it started can not be seen; it needs the wallet to be emptied and refilled within a minute.
+// 3. account_nextIndex is only the best block's nonce plus the *ready* transactions that this one node holds. It misses
+//    transactions that wait for an earlier nonce, and the ones another node of a load balanced RPC holds. So a higher
+//    value is proof that something is waiting, but an equal value is never proof that nothing is. What rules out a late
+//    inclusion is the era: the SDK signs with a mortal era of 64 blocks born at the best block when it signed, so nothing
+//    can be included after inclusionBound() blocks.
+// 4. Neither "channel: null" from the CLI nor the wallet balance is used for this decision.
+const SAFE_AFTER_BLOCKS = 80;
+const LEGACY_LAG_MARGIN = 400;
+const SAMPLE_GAP = 64;
+const MAX_SAMPLES = 12;
+const MAX_NONCE_STEPS = 6;
+
+// The last block in which a transaction of the run can still be included. The era is born at the best block, which can be
+// well ahead of the finalized one when finality lags, so the best block at the end of the run is saved with the record.
+// A record without it gets a generous lag allowance instead.
+function inclusionBound({ startBlock, finishedBlock, finishedHead }) {
+  const fin = Number.isSafeInteger(finishedBlock) ? finishedBlock : startBlock;
+  const head = Number.isSafeInteger(finishedHead) ? finishedHead : 0;
+  if (!Number.isSafeInteger(fin)) return NaN;
+  return Math.max(fin, head) + SAFE_AFTER_BLOCKS + (Number.isSafeInteger(finishedHead) ? 0 : LEGACY_LAG_MARGIN);
+}
+
+const asBig = (v) => { try { return v === undefined || v === null ? 0n : BigInt(v.toString().replace(/,/g, '')); } catch { return null; } };
+// Nonce and whether the account exists at one block. null when the node cannot answer.
+async function accountState(api, hash, addr) {
+  const at = await retry(() => api.at(hash));
+  const a = await retry(() => at.query.system.account(addr));
+  const nonce = Number(a && a.nonce !== undefined && a.nonce !== null ? a.nonce.toString() : NaN);
+  if (!Number.isSafeInteger(nonce) || nonce < 0) return null;
+  const providers = a.providers !== undefined && a.providers !== null ? Number(a.providers.toString()) : null;
+  const free = asBig(a.data && a.data.free), reserved = asBig(a.data && a.data.reserved);
+  if (free === null || reserved === null || (providers !== null && !Number.isSafeInteger(providers))) return null;
+  return { nonce, alive: providers !== null ? providers > 0 : free + reserved > 0n };
+}
+async function accountNonce(api, hash, addr) {
+  const st = await accountState(api, hash, addr);
+  return st ? st.nonce : null;
+}
+async function pendingNextIndex(api, addr) {
+  const n = Number(String(await retry(() => api.rpc.system.accountNextIndex(addr))));
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+const stateAtBlock = async (api, n, addr) => accountState(api, await retry(() => api.rpc.chain.getBlockHash(n)), addr);
+
+// verdict: 'none' (nothing signed, and nothing can still arrive), 'early' (nothing yet, a late inclusion is still possible),
+// 'pending' (the node shows a transaction of this wallet waiting), 'channels' (the wallet's own extrinsics opened these
+// channels), 'unknown' (an assumption could not be checked: use the slow scan).
+async function walletEvidence(api, addr, { startBlock, startNonce, startAlive, finishedBlock, finishedHead }) {
+  const out = { verdict: 'unknown', reason: '', channels: [], blocks: [], finalized: null, nonceNow: null, nonceStart: null, next: null, waitBlocks: 0, samples: 0 };
+  const unknown = (reason) => { out.verdict = 'unknown'; out.reason = reason; return out; };
+  try {
+    if (!Number.isSafeInteger(startBlock) || startBlock < 0) return unknown('No trustworthy starting block is known.');
+    const bound = inclusionBound({ startBlock, finishedBlock, finishedHead });
+    if (!Number.isSafeInteger(bound)) return unknown('No trustworthy end of the run is known.');
+    const finHash = await retry(() => api.rpc.chain.getFinalizedHead());
+    const fin = (await retry(() => api.rpc.chain.getHeader(finHash))).number.toNumber();
+    out.finalized = fin;
+    if (startBlock > fin) return unknown('The run started after the finalized block.');
+    const endBlock = Math.min(fin, Math.max(bound, startBlock));
+    if ((endBlock - startBlock) / SAMPLE_GAP > MAX_SAMPLES - 1) return unknown('The run lasted too long to check safely with a few requests.');
+
+    // Samples from the start to the end of the possible inclusion window, then the finalized head.
+    const points = [startBlock];
+    for (let b = startBlock + SAMPLE_GAP; b < endBlock; b += SAMPLE_GAP) points.push(b);
+    if (endBlock > startBlock) points.push(endBlock);
+    const states = [];
+    const saved = Number.isSafeInteger(startNonce) && startNonce >= 0 && typeof startAlive === 'boolean' ? { nonce: startNonce, alive: startAlive } : null;
+    // Two reads at a time: the public RPC rate limits bursts, and a 429 would only turn the check into 'unknown'.
+    for (let i = 0; i < points.length; i += 2) {
+      const part = await Promise.all(points.slice(i, i + 2).map((n, j) => (i + j === 0 && saved ? saved : stateAtBlock(api, n, addr))));
+      states.push(...part);
+    }
+    const finState = endBlock === fin ? states[states.length - 1] : await accountState(api, finHash, addr);
+    out.samples = points.length + (endBlock === fin ? 0 : 1);
+    const chain = endBlock === fin ? states : [...states, finState];
+    if (chain.some((x) => !x)) return unknown('The account could not be read at every sampled block.');
+    for (let i = 1; i < chain.length; i++) {
+      if (chain[i].nonce < chain[i - 1].nonce) return unknown('The account nonce went down, so the account was probably removed and created again. The nonce cannot prove anything then.');
+      if (chain[i - 1].alive && !chain[i].alive) return unknown('The account disappeared during the run (its balance fell below the existential deposit), so its nonce cannot be trusted.');
+    }
+    if (saved && states[0] !== saved) return unknown('Internal inconsistency in the saved start state.');
+    const nonceStart = chain[0].nonce, nonceNow = chain[chain.length - 1].nonce;
+    const nonceEnd = states[states.length - 1].nonce;
+    Object.assign(out, { nonceStart, nonceNow });
+    const next = await pendingNextIndex(api, addr);
+    if (next === null) return unknown('The pending nonce is not available.');
+    out.next = next;
+    if (next < nonceNow) return unknown('The node answering is behind the finalized state (its next nonce is below the finalized nonce).');
+    if (next > nonceNow) { out.verdict = 'pending'; return out; }
+
+    if (nonceNow > nonceStart) {
+      if (nonceNow - nonceStart > MAX_NONCE_STEPS) return unknown('Too many transactions to locate quickly.');
+      let base = nonceStart, lo = startBlock, hiIdx = 0;
+      const blockOf = (i) => (i < points.length ? points[i] : fin);
+      while (base < nonceNow) {
+        hiIdx = chain.findIndex((x, i) => i > 0 && x.nonce > base);
+        if (hiIdx < 1) return unknown('The transactions of the wallet could not be located.');
+        lo = blockOf(hiIdx - 1);
+        // The nonce is non-decreasing across the checked samples, so bisecting between two samples is exact.
+        let hi = blockOf(hiIdx);
+        while (hi - lo > 1) {
+          const mid = lo + Math.floor((hi - lo) / 2);
+          const st = await stateAtBlock(api, mid, addr);
+          if (!st) return unknown('The account could not be read while locating its transactions.');
+          if (st.nonce > base) hi = mid; else lo = mid;
+        }
+        const hash = await retry(() => api.rpc.chain.getBlockHash(hi));
+        out.blocks.push(hi);
+        for (const ev of await blockEvents(api, hi, hash)) {
+          if (ev.section === 'computeChannel' && OPEN_EVENTS.includes(ev.method) && ev.data && normalize(ev.data.agent) === addr && hex64(ev.data.channelId)) {
+            const id = String(ev.data.channelId).toLowerCase();
+            if (!out.channels.includes(id)) out.channels.push(id);
+          }
+        }
+        const here = await accountState(api, hash, addr);
+        if (!here || here.nonce <= base) return unknown('The account nonce could not be followed through the located blocks.');
+        base = here.nonce;
+      }
+      if (base !== nonceNow) return unknown('The located transactions do not add up to the nonce of the finalized head.');
+      if (out.channels.length) { out.verdict = 'channels'; return out; }
+    }
+    if (fin < bound) { out.verdict = 'early'; out.waitBlocks = bound - fin; return out; }
+    if (nonceEnd !== nonceStart && nonceNow === nonceStart) return unknown('The nonce readings are inconsistent.');
+    out.verdict = 'none';
+    return out;
+  } catch (e) {
+    return unknown('The chain could not be read for this check (' + clean(e && e.message, 80) + ').');
+  }
+}
+
 // What the runtime documents for a channel in this state. The three calls are permissionless: expire_force_open
 // refunds an unacknowledged force_open after its ack deadline, timeout refunds an Open channel that passed its
 // maximum duration without a settlement, and finalize completes a force settled channel after its challenge window.
@@ -134,7 +274,11 @@ function printChannelReport(r, log) {
 function explainSessionError(message, diagnostics) {
   const m = String(message || '');
   const lines = [];
-  if (/\b402\b|payment required/i.test(m)) {
+  if (/RPC unreachable|timed out after \d+ seconds?/i.test(m)) {
+    lines.push('What this means: the CLI could not reach the FLOP Testnet RPC in time, The public RPC is sometimes slow. A connection failure usually happens before anything is sent, but this guide does not assume that.');
+    lines.push('This guide gives the CLI 45 seconds for the connection (the CLI default is 10). To change it, set GUIDE_RPC_TIMEOUT_MS (5000 to 300000) before the run command.');
+    lines.push('Whether a channel was opened is decided from the wallet nonce on the blockchain below, never from "channel: null" alone.');
+  } else if (/\b402\b|payment required/i.test(m)) {
     lines.push('What this means: the miner answered HTTP 402 (payment refused) before doing any work.');
     lines.push('Common reasons: the escrow is below that miner\'s current minimum, or the starter session places (for wallets under 3.5 FLOP) are used up for today, or this wallet already had its starter session.');
     lines.push('Your escrow comes back when the channel expires. The fees for opening and closing the channel are not refunded.');
@@ -233,5 +377,5 @@ function submitExtrinsic(api, tx, pair, { expect, timeoutMs = 240000 } = {}) {
 
 module.exports = {
   ACK_WINDOW_BLOCKS, SCAN_BATCH, TERMINAL, readChannel, finalizedNumber, blockEvents, describeNeed, channelReport, printChannelReport,
-  explainSessionError, startMonitor, submitExtrinsic,
+  explainSessionError, startMonitor, submitExtrinsic, walletEvidence, accountNonce, accountState, inclusionBound, SAFE_AFTER_BLOCKS, LEGACY_LAG_MARGIN, SAMPLE_GAP,
 };

@@ -166,8 +166,23 @@ const shuffle = (list, rng) => {
 const sameMiner = (a, b) => a.miner === b.miner && a.endpoint === b.endpoint && a.model === b.model;
 
 // Chooses one session for the balance. A source that fails is skipped, never trusted blindly. Nothing here spends anything.
-async function selectSession({ free, modelArg, getTensormesh, getTayadesu, getHint, verify, rng = Math.random }) {
+// With minerArg (and optionally endpointArg) only that listed miner is considered. Every check stays the same, and no other
+// miner is ever substituted for it.
+async function selectSession({ free, modelArg, minerArg = null, endpointArg = null, getTensormesh, getTayadesu, getHint, verify, rng = Math.random }) {
   const notes = [];
+  const listed = [];
+  const isChosen = (c) => c.miner === minerArg && (!endpointArg || c.endpoint === endpointArg);
+  const pin = (list) => {
+    if (!minerArg) return list;
+    return list.filter(isChosen);
+  };
+  const record = (list) => { if (minerArg) for (const c of list.filter(isChosen)) listed.push(`${c.model} (minimum ${c.min === null || c.min === undefined ? '?' : fmt(c.min)} FLOP)`); };
+  const modelsOf = (list, defaults) => {
+    if (modelArg) return [modelArg];
+    if (!minerArg) return defaults;
+    const own = [...new Set(list.filter(isChosen).map((c) => c.model))];
+    return [...defaults.filter((m) => own.includes(m)), ...own.filter((m) => !defaults.includes(m))];
+  };
   const done = (s) => ({ ...s, notes });
   const stop = (message) => ({ stop: message, notes });
   const tryList = async (cands, escrowFor, label) => {
@@ -200,9 +215,10 @@ async function selectSession({ free, modelArg, getTensormesh, getTayadesu, getHi
   const fromTensormesh = async (escrow, kind) => {
     const tm = await load(getTensormesh, 'The TensorMesh list');
     if (!tm) return null;
-    const models = modelArg ? [modelArg] : TM_DEFAULT_MODELS;
+    record(tm.candidates);
+    const models = modelsOf(tm.candidates, TM_DEFAULT_MODELS);
     for (const model of models) {
-      const pool = tm.candidates.filter((c) => c.model === model && c.min <= escrow);
+      const pool = pin(tm.candidates.filter((c) => c.model === model && c.min <= escrow));
       if (!pool.length) continue;
       const hint = await load(() => getHint('tensormesh', model, fmt(escrow)), 'The TensorMesh load hint');
       const r = await tryList(ordered(pool, hint), () => escrow, 'TensorMesh miner');
@@ -213,18 +229,22 @@ async function selectSession({ free, modelArg, getTensormesh, getTayadesu, getHi
   const fromTayadesuRegular = async () => {
     const ty = await load(getTayadesu, 'The Tayadesu list');
     if (!ty) return null;
-    const model = modelArg || TAYADESU_DEFAULT_MODEL;
-    const pool = ty.candidates.filter((c) => c.model === model && !c.busy && c.min !== null && c.min <= ESCROW_CAP)
-      .sort((a, b) => a.waiting - b.waiting || a.load - b.load);
-    const r = await tryList(pool, (c) => c.min, 'Tayadesu miner');
-    return r ? done({ kind: 'regular', source: 'tayadesu', pick: r.c, escrow: r.escrow, check: r.v }) : null;
+    record(ty.candidates);
+    for (const model of modelsOf(ty.candidates, [TAYADESU_DEFAULT_MODEL])) {
+      const pool = pin(ty.candidates.filter((c) => c.model === model && !c.busy && c.min !== null && c.min <= ESCROW_CAP))
+        .sort((a, b) => a.waiting - b.waiting || a.load - b.load);
+      const r = await tryList(pool, (c) => c.min, 'Tayadesu miner');
+      if (r) return done({ kind: 'regular', source: 'tayadesu', pick: r.c, escrow: r.escrow, check: r.v });
+    }
+    return null;
   };
   const fromTayadesuStarter = async () => {
     const ty = await load(getTayadesu, 'The Tayadesu list');
     if (!ty) return null;
-    const model = modelArg || TAYADESU_DEFAULT_MODEL;
+    record(ty.candidates);
+    const model = modelsOf(ty.candidates, [TAYADESU_DEFAULT_MODEL])[0] || TAYADESU_DEFAULT_MODEL;
     const hint = await load(() => getHint('tayadesu', model, fmt(STARTER)), 'The Tayadesu starter answer');
-    const match = hint && ty.candidates.find((c) => c.model === model && sameMiner(c, hint));
+    const match = hint && ty.candidates.find((c) => c.model === model && sameMiner(c, hint) && (!minerArg || isChosen(c)));
     if (!match) return null;
     const r = await tryList([match], () => STARTER, 'Tayadesu miner');
     return r ? done({ kind: 'starter', source: 'tayadesu', pick: r.c, escrow: r.escrow, check: r.v, warning: 'The Tayadesu starter places are limited per day. A refusal (HTTP 402) refunds the escrow but still costs about 0.025 FLOP in fees.' }) : null;
@@ -234,6 +254,11 @@ async function selectSession({ free, modelArg, getTensormesh, getTayadesu, getHi
   if (free < REGULAR_MIN) found = (await fromTensormesh(STARTER, 'starter')) || (await fromTayadesuStarter());
   else found = (await fromTayadesuRegular()) || (await fromTensormesh(REGULAR_MIN, 'regular'));
   if (found) return found;
+  if (minerArg) {
+    return stop(listed.length
+      ? `The miner you chose (${minerArg}) is listed (${[...new Set(listed)].join(', ')}) but did not pass the checks for your balance right now. No other miner was used instead.`
+      : `The miner you chose (${minerArg}${endpointArg ? ' at ' + endpointArg : ''}) is not in the lists for this model or does not match the listed endpoint. No other miner was used instead. See: bash scripts/agent.sh miners`);
+  }
   return stop('No miner passed the checks right now. Try again in a few minutes.');
 }
 

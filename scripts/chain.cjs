@@ -6,7 +6,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { randomBytes } = require('crypto');
 
-const { GENESIS, RPC, FAUCET, TENSORMESH_URL, TENSORMESH_PICK_URL, MINERS_URL, LIVE_URL, PICK_URL, VOUCHER, FIRST_VOUCHER_BLOCK,
+const { GENESIS, RPC, FAUCET, EXPLORER, TENSORMESH_URL, TENSORMESH_PICK_URL, MINERS_URL, LIVE_URL, PICK_URL, VOUCHER, FIRST_VOUCHER_BLOCK,
   MAX_TOKENS, MAX_DURATION, MODEL_RE, UNIT, parseFlop, fmt, rawNum, hex64, sleep, clean, utc, retry, lib, normalize } = require('./lib/common.cjs');
 const M = require('./lib/miners.cjs');
 const CH = require('./lib/channel.cjs');
@@ -80,13 +80,50 @@ async function realConnect() {
 const hooks = { fetchJson: realFetchJson, connect: realConnect };
 const fetchJson = (u, l) => hooks.fetchJson(u, l);
 
-async function withApi(fn, signal) {
+// Progress lines. They are on by default so a slow public RPC never looks like a hang.
+const stamp = () => new Date().toISOString().slice(11, 19);
+const progress = (m) => log(`[${stamp()}] ${m}`);
+const steps = (total) => { let n = 0; return (m) => progress(`[${++n}/${total}] ${m}`); };
+const secs = (t0) => `${((Date.now() - t0) / 1000).toFixed(1)} s`;
+function withTimeout(promise, ms) {
+  let timer;
+  return Promise.race([promise, new Promise((resolve) => { timer = setTimeout(() => resolve(null), ms); })]).finally(() => clearTimeout(timer));
+}
+
+// The official CLI gives up on the RPC connection after 10 seconds by default (SDK DEFAULT_RPC_TIMEOUT_MS). It reads
+// FLOP_RPC_TIMEOUT_MS, the same value as its --rpc-timeout option, so a slow public RPC gets more time before a session
+// opens. The guide never changes it for the faucet claim.
+const DEFAULT_CLI_RPC_TIMEOUT_MS = 45000;
+function cliRpcTimeoutMs(env = process.env) {
+  const raw = String(env.GUIDE_RPC_TIMEOUT_MS || '').trim();
+  if (!raw) return DEFAULT_CLI_RPC_TIMEOUT_MS;
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || n < 5000 || n > 300000) throw Error('GUIDE_RPC_TIMEOUT_MS must be a whole number of milliseconds between 5000 and 300000.');
+  return n;
+}
+
+// Where does the explorer say this transaction is? It is only a hint: the caller reads that block from the RPC and
+// accepts it only when the block body holds the same hash. Any problem simply means "no hint".
+async function explorerTxBlock(tx) {
+  if (!hex64(tx)) return null;
+  try {
+    const r = await withTimeout(fetchJson(`${EXPLORER}/api/transactions/${tx.toLowerCase()}`, 'The explorer'), 6000);
+    if (!r || !r.ok || !r.json || String(r.json.hash).toLowerCase() !== tx.toLowerCase()) return null;
+    const n = r.json.blockNumber;
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  } catch { return null; }
+}
+
+async function withApi(fn, signal, label) {
   let abandoned = false;
+  const t0 = Date.now();
+  if (label) progress(label);
   const connection = hooks.connect();
   connection.then((api) => { if (abandoned) api.disconnect().catch(() => {}); }, () => {});
   let api;
   try { api = await abortable(connection, signal); }
-  catch (e) { abandoned = true; throw e; }
+  catch (e) { abandoned = true; if (label) progress('The RPC connection failed.'); throw e; }
+  if (label) progress(`Connected to the RPC (${secs(t0)}).`);
   try { return await fn(api); } finally { await api.disconnect(); }
 }
 
@@ -116,11 +153,11 @@ async function unlock(password) {
   }
 }
 
-function runCli(args, { timeoutMs = 0, signal } = {}) {
+function runCli(args, { timeoutMs = 0, signal, env } = {}) {
   return new Promise((resolve) => {
     // The password reaches the CLI only through the environment, never through its arguments.
     const child = spawn(CLI, ['--network', 'testnet', '--keystore', WALLET, '--password-env', 'FLOP_PW', ...args], {
-      env: process.env, stdio: ['ignore', 'pipe', 'pipe'],
+      env: env ? { ...process.env, ...env } : process.env, stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '', stderr = '', finished = false, timedOut = false, interrupted = false;
     child.stdout.on('data', (c) => { stdout += c; });
@@ -702,7 +739,7 @@ const claimDeps = (addr, stop, args) => ({
   fetchLimits: async () => { const r = await fetchJson(FAUCET + '/limits', 'The faucet'); if (!r.ok || !r.json) throw Error('no limits'); return r.json; },
   withClaimApi: (fn) => withApi(fn, stop.signal),
   getBalance: (api) => api ? abortable(balances(api, addr), stop.signal) : withApi((a) => abortable(balances(a, addr), stop.signal), stop.signal),
-  proveTransfer: (o, api) => api ? proveTransfer(api, { to: addr, ...o }) : withApi((a) => proveTransfer(a, { to: addr, ...o }), stop.signal),
+  proveTransfer: (o, api) => api ? proveTransfer(api, { to: addr, hint: explorerTxBlock, ...o }) : withApi((a) => proveTransfer(a, { to: addr, hint: explorerTxBlock, ...o }), stop.signal),
 });
 
 // Runs before the YES question and the password. It sends nothing and needs no password: it looks for funds that
@@ -765,44 +802,131 @@ async function getHint(source, model, flop) {
   return { miner: j.miner, endpoint: j.endpoint, model: j.model };
 }
 
-async function showMiners() {
-  const [tm, ty] = await Promise.allSettled([getTensormesh(), getTayadesu()]);
-  if (tm.status === 'fulfilled') {
-    log(`${M.LABEL.tensormesh}. Only miners that pass the checks are counted.\n`);
-    const by = {};
-    for (const c of tm.value.candidates) { const k = c.model; by[k] = by[k] || { n: 0, min: c.min }; by[k].n++; if (c.min < by[k].min) by[k].min = c.min; }
-    for (const [model, v] of Object.entries(by).sort()) log(`${model.padEnd(18)} ${String(v.n).padStart(3)} ready, smallest escrow ${fmt(v.min)} FLOP`);
-    log(`(${tm.value.notReady} not ready, ${tm.value.rejected} rejected by the checks, list updated ${tm.value.updatedAt})`);
-  } else log('TensorMesh list: ' + clean(tm.reason.message, 160));
+// Reads the wallet balance for the miner list. A missing wallet or a slow RPC only means the list has no balance column.
+async function readBalanceForList() {
+  let addr;
+  try { addr = walletAddress(); } catch { return { note: 'No wallet yet, so the list cannot say what you can use. Run: bash scripts/agent.sh wallet' }; }
+  try {
+    const free = await withApi(async (api) => (await balances(api, addr)).finalized, undefined, 'Reading your wallet balance from the chain...');
+    return { addr, free };
+  } catch (e) { return { addr, note: 'The balance could not be read right now (' + clean(e.message, 80) + '), so the list cannot say what you can use.' }; }
+}
+
+// What a balance allows for one listed miner, in plain words, and the command that uses it.
+function usability(free, c, kind) {
+  if (free === undefined) return { ok: null, text: 'balance unknown' };
+  if (kind === 'tensormesh') {
+    const escrow = free < M.REGULAR_MIN ? M.STARTER : M.REGULAR_MIN;
+    if (c.min > escrow) return { ok: false, text: `needs a larger balance: its minimum is ${fmt(c.min)} FLOP, you can use at most ${fmt(escrow)} FLOP now` };
+    const need = escrow + M.FEE_RESERVE;
+    return free >= need ? { ok: true, text: `usable now, escrow ${fmt(escrow)} FLOP` } : { ok: false, text: `needs at least ${fmt(need)} FLOP, you have ${fmt(free)}` };
+  }
+  if (c.busy) return { ok: false, text: 'busy right now' };
+  if (c.min === null) return { ok: false, text: 'minimum unknown' };
+  const need = c.min + M.FEE_RESERVE;
+  return free >= need ? { ok: true, text: `usable now, escrow ${fmt(c.min)} FLOP` } : { ok: false, text: `needs at least ${fmt(need)} FLOP, you have ${fmt(free)}` };
+}
+
+async function showMiners(args = []) {
+  const all = args.includes('--all');
+  const bal = await readBalanceForList();
+  const free = bal.free;
   log();
-  if (ty.status === 'fulfilled') {
-    log(`${M.LABEL.tayadesu}. Only miners that appear in both of its lists are shown.\n`);
-    for (const c of ty.value.candidates.sort((a, b) => a.model.localeCompare(b.model) || a.waiting - b.waiting)) {
-      log(`${c.model.padEnd(18)} ${c.name.padEnd(5)} min ${c.min === null ? '?' : fmt(c.min)} FLOP  waiting ${c.waiting}  running ${c.load}${c.busy ? '  BUSY' : ''}`);
+  if (free !== undefined) {
+    log(`Your balance: ${fmt(free)} FLOP (finalized)`);
+    log(`  Starter session (escrow ${fmt(M.STARTER)} FLOP): ${free >= M.STARTER + M.FEE_RESERVE ? 'available' : `not yet, needs at least ${fmt(M.STARTER + M.FEE_RESERVE)} FLOP`}`);
+    log(`  Regular session (escrow ${fmt(M.REGULAR_MIN)} FLOP or more): ${free >= M.REGULAR_MIN + M.FEE_RESERVE ? 'available' : `not yet, needs at least ${fmt(M.REGULAR_MIN + M.FEE_RESERVE)} FLOP`}`);
+  } else log(bal.note);
+  log('Fees: about ' + fmt(M.OPEN_FEE_ESTIMATE) + ' FLOP to open a channel; ' + fmt(M.FEE_RESERVE) + ' FLOP always stay in the wallet.\n');
+  progress('Reading the miner lists (TensorMesh and the community list)...');
+  const [tm, ty] = await Promise.allSettled([getTensormesh(), getTayadesu()]);
+  const cmd = (model, c) => `bash scripts/agent.sh run ${model} --miner ${c.miner}`;
+  let usable = 0;
+  if (tm.status === 'fulfilled') {
+    log(`\n${M.LABEL.tensormesh}. Only miners that pass the checks are counted.\n`);
+    const by = {};
+    for (const c of tm.value.candidates) (by[c.model] = by[c.model] || []).push(c);
+    for (const [model, list] of Object.entries(by).sort()) {
+      list.sort((a, b) => (a.min < b.min ? -1 : a.min > b.min ? 1 : a.name.localeCompare(b.name)));
+      const okCount = list.filter((c) => usability(free, c, 'tensormesh').ok).length;
+      usable += okCount;
+      log(`${model}: ${list.length} ready, smallest escrow ${fmt(list[0].min)} FLOP${free !== undefined ? `, ${okCount} usable with your balance` : ''}`);
+      for (const c of (all ? list : list.slice(0, 5))) {
+        const u = usability(free, c, 'tensormesh');
+        log(`    ${c.name.padEnd(10)} ${c.miner}  min ${fmt(c.min)} FLOP  ${u.ok === null ? '' : u.ok ? 'OK: ' : 'no: '}${u.text}`);
+        if (u.ok) log(`        choose it: ${cmd(model, c)}`);
+      }
+      if (!all && list.length > 5) log(`    ... ${list.length - 5} more (bash scripts/agent.sh miners --all)`);
     }
-  } else log('Tayadesu list: ' + clean(ty.reason.message, 160));
+    log(`(${tm.value.notReady} not ready, ${tm.value.rejected} rejected by the checks, list updated ${tm.value.updatedAt})`);
+  } else log('\nTensorMesh list: ' + clean(tm.reason.message, 160));
+  if (ty.status === 'fulfilled') {
+    log(`\n${M.LABEL.tayadesu}. Only miners that appear in both of its lists are shown.\n`);
+    for (const c of ty.value.candidates.sort((a, b) => a.model.localeCompare(b.model) || a.waiting - b.waiting)) {
+      const u = usability(free, c, 'tayadesu');
+      if (u.ok) usable++;
+      log(`${c.model.padEnd(18)} ${c.name.padEnd(5)} ${c.miner}  min ${c.min === null ? '?' : fmt(c.min)} FLOP  waiting ${c.waiting}  running ${c.load}${c.busy ? '  BUSY' : ''}  ${u.ok === null ? '' : u.ok ? 'OK: ' : 'no: '}${u.text}`);
+      if (u.ok) log(`        choose it: ${cmd(c.model, c)}`);
+    }
+  } else log('\nTayadesu list: ' + clean(ty.reason.message, 160));
+  log('\nNext step:');
+  if (free === undefined) log('  Run: bash scripts/agent.sh run   (it picks a miner and shows the plan before anything is spent)');
+  else if (!usable) log(free < M.STARTER + M.FEE_RESERVE ? '  Your balance is below the smallest session. Run: bash scripts/agent.sh claim' : '  No listed miner fits your balance right now. Run: bash scripts/agent.sh run   (it explains why) or try again in a few minutes.');
+  else log('  Run: bash scripts/agent.sh run   to let the guide choose, or copy a "choose it" command above to use that miner.\n  Either way the plan is shown first and nothing is spent until you type YES.');
 }
 
 // Session plan
 
-async function plan(modelArg) {
+// `run [MODEL] [--miner ADDRESS [--endpoint https://HOST]]`. The model and the miner only narrow the choice; every check
+// (current lists, price, chain records, balance) still runs for the miner that is chosen.
+function parsePlanArgs(input) {
+  const args = Array.isArray(input) ? input : (input ? [input] : []);
+  const out = { model: undefined, miner: null, endpoint: null };
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    const m = /^(--miner|--endpoint)(?:=(.*))?$/.exec(a);
+    if (m) {
+      const value = m[2] !== undefined ? m[2] : args[++i];
+      const key = m[1] === '--miner' ? 'miner' : 'endpoint';
+      if (value === undefined || value === '' || String(value).startsWith('--')) throw Error(`${m[1]} needs a value.`);
+      if (out[key]) throw Error(`${m[1]} was given twice.`);
+      out[key] = String(value);
+    } else if (a.startsWith('--')) throw Error(`Unknown option ${clean(a, 40)}. Usage: bash scripts/agent.sh run [MODEL] [--miner ADDRESS [--endpoint https://HOST]]`);
+    else if (out.model !== undefined) throw Error('Only one model name can be given. Usage: bash scripts/agent.sh run [MODEL] [--miner ADDRESS [--endpoint https://HOST]]');
+    else out.model = a.toLowerCase();
+  }
+  if (out.model && !MODEL_RE.test(out.model)) throw Error('Invalid model name.');
+  if (out.miner) {
+    const n = normalize(out.miner);
+    if (!n) throw Error('The miner address is not a valid FLOP address.');
+    out.miner = n;
+  }
+  if (out.endpoint) {
+    if (!out.miner) throw Error('--endpoint can only be used together with --miner.');
+    if (!endpointOk(out.endpoint)) throw Error('The endpoint must be an https address without a path, for example https://edge-18.f.tensormesh.app');
+  }
+  return out;
+}
+
+async function plan(input) {
   const addr = walletAddress();
-  const model = modelArg ? String(modelArg).toLowerCase() : undefined;
-  if (model && !MODEL_RE.test(model)) throw Error('Invalid model name.');
+  const { model, miner: minerArg, endpoint: endpointArg } = parsePlanArgs(input);
   const s = readJson('session.json');
   if (s && (s.status === 'running' || s.status === 'uncertain')) {
     log('A previous session has no final result yet. Checking it first (read only).\n');
     if (!(await inspectSession(s, { write: true })).cleared) { process.exitCode = 2; return; }
     log();
   }
+  progress('Reading your wallet balance from the chain...');
   await withApi(async (api) => {
     const bal = await balances(api, addr);
     const free = bal.finalized;
     const ed = BigInt(api.consts.balances.existentialDeposit.toString());
     log('Wallet:', addr);
     log('Balance:', fmt(free), 'FLOP (finalized)');
+    progress(minerArg ? `Checking the miner you chose (${minerArg}): current lists, price, availability and chain records...` : 'Choosing a miner: reading the miner lists and checking the chain records...');
     const sel = await M.selectSession({
-      free, modelArg: model, getTensormesh, getTayadesu, getHint, verify: (c, e) => M.verifyOnChain(api, c, e),
+      free, modelArg: model, minerArg, endpointArg, getTensormesh, getTayadesu, getHint, verify: (c, e) => M.verifyOnChain(api, c, e),
     });
     const skipped = () => sel.notes.forEach((n) => log('  Note: ' + n));
     if (sel.stop) { log('\nNo session was opened. Nothing was spent.\n' + sel.stop); skipped(); process.exitCode = 2; return; }
@@ -813,7 +937,7 @@ async function plan(modelArg) {
     log('  Source:        ', M.LABEL[sel.source]);
     log('  Type:          ', sel.kind === 'starter' ? 'Starter session (for wallets under 3.5 FLOP)' : 'Regular session');
     log('  Model:         ', c.model);
-    log('  Miner:         ', c.miner, `(${c.name})`);
+    log('  Miner:         ', c.miner, `(${c.name})${minerArg ? ', chosen by you' : ''}`);
     log('  Endpoint:      ', c.endpoint);
     log('  Escrow:        ', fmt(sel.escrow), 'FLOP (paid out in full when the session settles)');
     log('  Fees:          ', `about ${fmt(M.OPEN_FEE_ESTIMATE)} FLOP for opening the channel. A refused session cost about 0.025 FLOP in fees in a live test.`);
@@ -825,7 +949,8 @@ async function plan(modelArg) {
       createdAt: Date.now(), wallet: addr, kind: sel.kind, source: sel.source, name: c.name, model: c.model, modelHash: c.modelHash || null,
       miner: c.miner, endpoint: c.endpoint, escrow: fmt(sel.escrow), escrowRaw: sel.escrow.toString(),
     });
-  });
+    log(`\nNext: bash scripts/agent.sh run${model ? ' ' + model : ''}${minerArg ? ' --miner ' + minerArg + (endpointArg ? ' --endpoint ' + endpointArg : '') : ''}  (asks for your question and a YES before anything is spent)`);
+  }, undefined, 'Connecting to the FLOP Testnet RPC (up to 30 seconds)...');
 }
 
 // Looking at a session whose result is unclear. Without write it changes nothing on disk, so it is safe while another command runs.
@@ -834,12 +959,37 @@ async function inspectSession(s, { write }) {
   const addr = walletAddress();
   return withApi(async (api) => {
     const fin = await CH.finalizedNumber(api);
+    const bound = CH.inclusionBound(s);
     const ids = new Set(s.channel ? [String(s.channel).toLowerCase()] : []);
     if (!ids.size) {
+      // Fast, read only evidence from the wallet's account nonce. It needs a few requests, not a scan of every block.
+      progress('Checking whether this wallet signed anything since the run started (account nonce, a few requests)...');
+      const ev = await CH.walletEvidence(api, addr, { startBlock: s.startBlock, startNonce: s.startNonce, startAlive: s.startAlive, finishedBlock: s.finishedBlock, finishedHead: s.finishedHead });
+      if (ev.verdict === 'none') {
+        const note = ev.blocks.length ? ` The ${ev.blocks.length} transaction block(s) of this wallet in that time opened no channel.` : '';
+        log(`No channel was opened. The wallet's nonce is ${ev.nonceNow} at finalized block ${ev.finalized}${ev.blocks.length ? '' : ', the same as at the start'}, no transaction of this wallet is waiting, and the last block where a transaction of this run could still be included has passed.${note}`);
+        log('This is read from the blockchain account nonce, not from the CLI answer or the balance.');
+        if (write) writeJson('session.json', { ...s, status: 'not_opened', proof: { method: 'account-nonce', nonceStart: ev.nonceStart, nonceNow: ev.nonceNow, finalized: ev.finalized, checkedAt: new Date().toISOString() } });
+        log(write ? 'You can start again. The next run asks for your confirmation again.' : 'The next run command clears the old record and asks for your confirmation again.');
+        return { cleared: true, reports: [], proof: ev };
+      }
+      if (ev.verdict === 'pending') {
+        log('A transaction of this wallet is still waiting to be included, so a channel may still open. Wait a few minutes and run: bash scripts/agent.sh status');
+        return { cleared: false, reports: [] };
+      }
+      if (ev.verdict === 'early') {
+        log(`No transaction of this wallet is on chain yet, but a late one is still possible for about ${ev.waitBlocks} more blocks (blocks are about one second apart). Wait and run: bash scripts/agent.sh status`);
+        return { cleared: false, reports: [] };
+      }
+      if (ev.verdict === 'channels') ev.channels.forEach((c) => ids.add(c));
+      else log(`The fast check could not be completed${ev.reason ? ' (' + ev.reason + ')' : ''}. Falling back to reading blocks one by one; this can take several minutes.`);
+    }
+    if (!ids.size) {
       // One run opens one channel, so the scan covers the run itself plus a margin for a late transaction.
-      const to = Math.min(fin, s.finishedBlock !== undefined ? s.finishedBlock + 80 : s.startBlock + 1500);
+      const to = Math.min(fin, Number.isSafeInteger(bound) ? bound : s.startBlock + 1500);
       log(`Looking for channels opened by your wallet in blocks ${s.startBlock} to ${to}...`);
-      for (let i = s.startBlock; i <= to && !ids.size; i += CH.SCAN_BATCH) {
+      for (let i = s.startBlock, k = 0; i <= to && !ids.size; i += CH.SCAN_BATCH, k++) {
+        if (k > 0 && k % 10 === 0) progress(`Scanned blocks ${s.startBlock} to ${Math.min(i, to)} of ${to}...`);
         const batch = Array.from({ length: Math.min(CH.SCAN_BATCH, to - i + 1) }, (_, j) => i + j);
         const found = await Promise.all(batch.map(async (n) => (await CH.blockEvents(api, n))
           .filter((e) => e.section === 'computeChannel' && ['ForceOpenRequested', 'ChannelOpened', 'OfferAccepted'].includes(e.method) && normalize(e.data.agent) === addr && hex64(e.data.channelId))
@@ -848,7 +998,7 @@ async function inspectSession(s, { write }) {
       }
     }
     if (!ids.size) {
-      const safeAfter = (s.finishedBlock ?? s.startBlock) + 80;
+      const safeAfter = Number.isSafeInteger(bound) ? bound : (s.finishedBlock ?? s.startBlock) + 80;
       if (fin < safeAfter) {
         log('No channel found yet, but a late transaction is still possible. Wait about two minutes and run: bash scripts/agent.sh status');
         return { cleared: false, reports: [] };
@@ -943,7 +1093,7 @@ async function recoverRun() {
     log(`Sending computeChannel.${spec.call} once. Waiting for finality, this can take a minute.`);
     let result;
     if (p.action === 'finalize') {
-      const r = await runCli(['channel', 'finalize', p.channel, '--json']);
+      const r = await runCli(['channel', 'finalize', p.channel, '--json'], { env: { FLOP_RPC_TIMEOUT_MS: String(cliRpcTimeoutMs()) } });
       result = r.code === 0 ? { ok: true } : { ok: false, uncertain: true, message: clean(r.stderr || r.stdout, 600) };
     } else {
       result = await CH.submitExtrinsic(api, api.tx.computeChannel[spec.call](p.channel), pair, { expect: spec.expect });
@@ -970,10 +1120,19 @@ async function scanBlock(api, tx, n) {
 }
 async function findTx(api, tx, from, { to, waitMs = 0 } = {}) {
   const deadline = Date.now() + waitMs;
-  let next = from, dots = 0;
+  let next = from, dots = 0, hinted = false;
   for (;;) {
     const fin = await retry(() => CH.finalizedNumber(api));
     const limit = to === undefined ? fin : Math.min(fin, to);
+    if (!hinted) {
+      // One explorer lookup says where to look. The block is still read from the RPC and must hold the same hash.
+      hinted = true;
+      const n = await explorerTxBlock(tx);
+      if (Number.isSafeInteger(n) && n >= from && n <= limit) {
+        const hit = await scanBlock(api, tx, n).catch(() => null);
+        if (hit) return { hit, fin };
+      }
+    }
     while (next <= limit) {
       const upto = Math.min(limit, next + 7);
       const hits = await Promise.all(Array.from({ length: upto - next + 1 }, (_, j) => scanBlock(api, tx, next + j)));
@@ -1109,31 +1268,41 @@ async function execute() {
   const prompt = checkPrompt(process.env.GUIDE_PROMPT);
   const prev = readJson('session.json');
   if (prev && ['running', 'uncertain'].includes(prev.status)) throw Error('A previous session has no final result yet. Run: bash scripts/agent.sh status');
+  const rpcTimeout = cliRpcTimeoutMs();
+  const step = steps(7);
+  step('Checking the wallet password...');
   await unlock(process.env.FLOP_PW);
 
   // Refresh everything right before spending: balance, fees, the miner lists and the chain records.
-  const start = await withApi(async (api) => {
+  step('Reading the wallet balance from the chain...');
+  let start = await withApi(async (api) => {
     const b = await balances(api, addr);
     const ed = BigInt(api.consts.balances.existentialDeposit.toString());
     if (b.finalized < escrow + M.FEE_RESERVE || b.finalized - escrow - M.OPEN_FEE_ESTIMATE < ed) {
       throw Error(`Balance ${fmt(b.finalized)} FLOP is not enough for the escrow, the fee reserve and the existential deposit. Nothing was spent.`);
     }
+    step('Re-checking the miner: current price, availability and chain records...');
     const again = await M.revalidate({ plan: p, getTensormesh, getTayadesu, getHint, verify: (c, e) => M.verifyOnChain(api, c, e) });
     if (!again.ok) throw Error(`${again.reason} Nothing was spent. Run: bash scripts/agent.sh run`);
-    return b.block;
-  });
+    // The nonce at the start is what lets a later check prove, in a few requests, whether this run signed anything.
+    const st = await CH.accountState(api, await retry(() => api.rpc.chain.getBlockHash(b.block)), addr).catch(() => null);
+    return { block: b.block, nonce: st ? st.nonce : null, alive: st ? st.alive : null };
+  }, undefined, 'Connecting to the FLOP Testnet RPC (up to 30 seconds)...');
   const summary = { kind: p.kind, source: p.source, name: p.name, model: p.model, modelHash: p.modelHash, miner: p.miner, endpoint: p.endpoint, escrow: p.escrow };
-  writeJson('session.json', { status: 'running', startBlock: start, startedAt: new Date().toISOString(), plan: summary });
+  const startNonce = start.nonce, startAlive = start.alive;
+  start = start.block;
+  const nonceField = startNonce !== null && startNonce !== undefined && typeof startAlive === 'boolean' ? { startNonce, startAlive } : {};
+  writeJson('session.json', { status: 'running', startBlock: start, ...nonceField, startedAt: new Date().toISOString(), plan: summary });
   removeFile('plan.json');
 
-  log(`\nOpening a payment channel of ${p.escrow} FLOP with ${p.miner} (${M.LABEL[p.source].split(' (')[0]}).`);
+  step(`Opening a payment channel of ${p.escrow} FLOP with ${p.miner} (${M.LABEL[p.source].split(' (')[0]}). The official CLI is running and waits up to ${Math.round(rpcTimeout / 1000)} seconds for the RPC.`);
   log('This can take several minutes. Do not close the terminal or start anything else. Ctrl+C stops it safely.');
   const stop = interruptible();
   const monitor = CH.startMonitor({ connect: () => hooks.connect(), addr, startBlock: start, log });
   let r;
   try {
     r = await runCli(['session', 'run', '--via', 'force', '--miner', p.miner, '--endpoint', p.endpoint, '--model', p.source === 'tayadesu' ? p.modelHash : p.model,
-      '--max-flop', p.escrow, '--max-duration', String(MAX_DURATION), '--max-tokens', String(MAX_TOKENS), `--prompt=${prompt}`, '--json'], { signal: stop.signal });
+      '--max-flop', p.escrow, '--max-duration', String(MAX_DURATION), '--max-tokens', String(MAX_TOKENS), `--prompt=${prompt}`, '--json'], { signal: stop.signal, env: { FLOP_RPC_TIMEOUT_MS: String(rpcTimeout) } });
   } finally {
     stop.release();
   }
@@ -1147,19 +1316,21 @@ async function execute() {
     };
     writeJson('last-session.json', receipt);
     writeJson(`session-${Date.now()}.json`, receipt);
-    writeJson('session.json', { status: 'uncertain', startBlock: start, plan: summary, channel: receipt.channel, tx: receipt.settle_tx });
+    writeJson('session.json', { status: 'uncertain', startBlock: start, ...nonceField, plan: summary, channel: receipt.channel, tx: receipt.settle_tx });
+    step('Inference finished and the channel settled. The reply follows.');
     log('\nModel reply:\n' + clean(ok.reply, 4000));
     log('\nChannel:', receipt.channel);
     log('Settlement transaction:', receipt.settle_tx);
     log('Cooperative:', receipt.cooperative, '| verified inference turns:', receipt.verified_turns, '| completion tokens:', clean(receipt.completion_tokens, 10));
-    log('\nChecking the settlement and your vouchers on the blockchain. Waiting for finality can take a few minutes.');
+    step('Locating the settlement transaction and waiting for finality (up to 4 minutes)...');
     const from = await withApi(async (api) => {
       const c = CH.readChannel(await api.query.computeChannel.channels(receipt.channel));
       return c ? Math.max(start, c.openedAt) : start;
     });
     const v = await verifyTx({ tx: receipt.settle_tx, wallet: addr, from, waitMs: 240000 });
+    progress(v.verified ? 'Settlement and voucher events verified on chain.' : 'The settlement or the vouchers are not verified yet.');
     if (!v.verified) process.exitCode = 3;
-    else writeJson('session.json', { status: 'settled', startBlock: start, plan: summary, channel: receipt.channel, tx: receipt.settle_tx });
+    else writeJson('session.json', { status: 'settled', startBlock: start, ...nonceField, plan: summary, channel: receipt.channel, tx: receipt.settle_tx });
     return;
   }
 
@@ -1167,8 +1338,11 @@ async function execute() {
   const e = parseCliJson(r.stderr, r.stdout) || {};
   const message = clean(e.message || r.stderr || r.stdout || (r.interrupted ? 'Stopped by you with Ctrl+C.' : 'No message.'), 20000);
   const channel = hex64(e.channel) ? e.channel.toLowerCase() : seenChannel;
-  const finishedBlock = await withApi(async (api) => CH.finalizedNumber(api)).catch(() => start);
-  writeJson('session.json', { status: 'uncertain', startBlock: start, finishedBlock, plan: summary, channel, error: message });
+  // The best block matters as much as the finalized one: a transaction is born at the best block, which can be well ahead
+  // of the finalized block when finality lags, and its last possible inclusion is counted from there.
+  const ends = await withApi(async (api) => ({ finishedBlock: await CH.finalizedNumber(api), finishedHead: (await retry(() => api.rpc.chain.getHeader())).number.toNumber() })).catch(() => ({ finishedBlock: start }));
+  const { finishedBlock, finishedHead } = ends;
+  writeJson('session.json', { status: 'uncertain', startBlock: start, ...nonceField, finishedBlock, ...(finishedHead !== undefined ? { finishedHead } : {}), plan: summary, channel, error: message });
   log('\nThe session did not finish normally.');
   log('Complete message from the miner or the CLI:');
   log(message);
@@ -1177,7 +1351,7 @@ async function execute() {
   log();
   CH.explainSessionError(message, e.diagnostics).forEach((l) => log(l));
   if (channel) log('\nChannel:', channel);
-  log('\nNo new channel is opened automatically. Reading the blockchain now (read only).\n');
+  step('No new channel is opened automatically. Checking the blockchain now (read only)...');
   await inspectSession(readJson('session.json'), { write: true });
   log('\nTo try again, run: bash scripts/agent.sh run. It asks for your confirmation again.');
   process.exitCode = 1;
@@ -1194,8 +1368,8 @@ async function main() {
     case 'claim': return claim(args);
     case 'claim-check': return claimCheck(args);
     case 'funded': return forgetClaim();
-    case 'miners': return showMiners();
-    case 'plan': return plan(args[0]);
+    case 'miners': return showMiners(args);
+    case 'plan': return plan(args);
     case 'execute': return execute();
     case 'status': return statusCommand();
     case 'recover-plan': return recoverPlan(args[0]);
@@ -1211,6 +1385,6 @@ if (require.main === module) {
 } else {
   module.exports = {
     hooks, claimFlow, classifyClaim, appendTelemetry, attemptRecord, nextClaimNonce, claimCheck, waitInfo, plan, execute, inspectSession, statusCommand, recoverPlan, recoverRun, evaluate, verifyTx, verifyCommand,
-    createWallet, showLimits, showMiners, forgetClaim, balances, unlock, parseCliJson,
+    createWallet, showLimits, showMiners, parsePlanArgs, usability, cliRpcTimeoutMs, explorerTxBlock, forgetClaim, balances, unlock, parseCliJson,
   };
 }

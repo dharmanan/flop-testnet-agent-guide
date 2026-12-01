@@ -4,6 +4,8 @@
 const RPC = 'wss://testnet.flop.network';
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
 const FAUCET = 'https://faucet.flop.network';
+// Public block explorer. Its answers are only used as a hint where to look: every hint is verified against the RPC.
+const EXPLORER = 'https://testnet.flopscan.io';
 const TENSORMESH_URL = 'https://flop.tensormesh.app/api/miners';
 const TENSORMESH_PICK_URL = 'https://flop.tensormesh.app/api/pick';
 const TENSORMESH_HOST_SUFFIX = '.tensormesh.app';
@@ -52,7 +54,7 @@ const normalize = (a) => {
 };
 
 module.exports = {
-  RPC, GENESIS, FAUCET, TENSORMESH_URL, TENSORMESH_PICK_URL, TENSORMESH_HOST_SUFFIX, MINERS_URL, LIVE_URL, PICK_URL,
+  RPC, GENESIS, FAUCET, EXPLORER, TENSORMESH_URL, TENSORMESH_PICK_URL, TENSORMESH_HOST_SUFFIX, MINERS_URL, LIVE_URL, PICK_URL,
   VOUCHER, FIRST_VOUCHER_BLOCK, MAX_TOKENS, MAX_DURATION, MODEL_RE, UNIT,
   parseFlop, fmt, rawNum, hex64, sleep, clean, utc, retry, lib, normalize,
 };

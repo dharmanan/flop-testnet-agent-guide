@@ -189,6 +189,9 @@ Hangi oturumu alacağınız bakiyenize bağlıdır:
 * 3,5 FLOP'tan azınız varsa, örneğin yeni bir cüzdanın aldığı 1 FLOP, 0,9 FLOP tutarında starter oturum alırsınız. Varsayılan model Qwen3 14B, sonra Qwen3 8B'dir. TensorMesh tarafında kontrolleri geçen bir şey yoksa script Tayadesu starter oturumunu dener. Tayadesu bunu cüzdan başına bir kez ve günde yalnızca sınırlı sayıda verir.
 * 3,5 FLOP veya daha fazlanız varsa 3,5 FLOP tutarında normal oturum alırsınız. Miner yoğunsa biraz daha yüksek bir tutar istenebilir. Varsayılan model Qwen3 8B'dir. Tayadesu tarafında bir şey yoksa alternatif TensorMesh'tir.
 * Modeli kendiniz seçmek için `bash scripts/agent.sh run qwen/qwen3-4b` yazın. Hangi modellerin olduğunu `bash scripts/agent.sh miners` ile görebilirsiniz.
+* Belirli bir miner'ı kullanmak için `bash scripts/agent.sh run qwen/qwen3-14b --miner 5FCWtR2RoEmTdgbuapEoJd9bjwL6o5Sj1qSUN1c5T8twonuC --endpoint https://edge-18.f.tensormesh.app` yazın. Miner güncel listelerde olmalıdır. Otomatik seçimdeki kontrollerin hepsi çalışır (güncel fiyat, erişilebilirlik, zincir kaydı, bakiyeniz); miner bunları geçemezse plan oluşturulmaz ve yerine başka miner kullanılmaz. `bash scripts/agent.sh miners` bakiyenizi, hangi miner'ların kullanılabildiğini ve her biri için kopyalanabilir komutu gösterir.
+* Resmî CLI varsayılan olarak RPC için yalnızca 10 saniye bekler. Bu rehber oturum sırasında 45 saniye verir (`FLOP_RPC_TIMEOUT_MS`, CLI'ın `--rpc-timeout` seçeneğiyle aynı değer). Değiştirmek için `run` öncesinde `GUIDE_RPC_TIMEOUT_MS` (5000 ile 300000 arası) tanımlayın. Faucet talebi etkilenmez.
+* Her adım saatli bir ilerleme satırı yazar; yavaş bir halka açık RPC takılma gibi görünmez.
 
 Öneriden sonra script sizden sorunuzu ister. Kendi sorunuzu yazın ya da Enter'a basıp hazır örnek soruyu kullanın. Sonra soruyu tekrar gösterir ve YES yazmanızı ister. Bundan önce hiçbir şey harcanmaz. YES'ten sonra cüzdan parolanızı sorar.
 
@@ -215,6 +218,16 @@ Oturum çalışırken script tahmin değil, blockchain'in gösterdiklerini yazar
 ### Oturum başarısız olursa
 
 Bir işlem hata ile biterse script miner'ın tam mesajını kesmeden gösterir, sık görülen durumları sade bir dille açıklar (örneğin HTTP 402: miner hiçbir iş yapmadan reddetti, çünkü escrow minimumunun altındaydı ya da starter yerleri doluydu) ve sonra blockchain'i okur. Kanalın durumunu, escrow'un geri gelip gelmediğini ve cüzdanınızın ücret olarak ne kadar ödediğini yazar. Kendi başına hiçbir zaman yeni kanal açmaz. Yeniden denemek için `bash scripts/agent.sh run` komutunu tekrar çalıştırın. Sorunuzu, YES onayınızı ve parolanızı yeniden ister.
+
+Kanal olmadan biten bir çalıştırmadan sonra (örneğin `channel: null`) script artık yüzlerce blok okumaz. Cüzdanınızın imzaladığı her işlem hesap nonce'unu bir artırır ve kanal açmak imzanızı gerektirir (SDK'nın direkt oturumu kendi anahtarınızla imzalar, delege yoktur). Script çalıştırma başındaki hesabı, olası eklenme penceresinin sonundaki ve finalize başlıktaki hesapla karşılaştırır ve `not_opened` sonucunu yalnızca şunların hepsi doğruysa verir:
+
+* Nonce aynıdır. Hesap birkaç blokta (en çok 64 blok arayla) okunur, çünkü nonce her zaman artmaz: reap edilen (bakiyesi existential deposit'in altına düşen) ve yeniden oluşan bir hesap nonce 0'dan başlar. Nonce'un düşmesi ya da hesabın kaybolup geri gelmesi kontrolü "bilinmiyor" yapar. İki örnek arasında kalan ve nonce'u başlangıç değerine döndüren bir reap ve yeniden oluşma görülemez; bunun için cüzdanınızın yaklaşık bir dakika içinde boşaltılıp yeniden doldurulması gerekir.
+* Pencere geçmiştir. SDK, imzaladığı anki en iyi blokta doğan 64 blokluk mortal era ile imzalar; bu yüzden pencere, çalıştırmanın bittiği andaki en iyi bloktan 80 blok sonra biter (finality gecikirse en iyi blok finalize bloğun ilerisinde olabilir; kayıtla birlikte saklanır). Eski sürümün kaydettiği kayıtlara ek olarak 400 blok pay verilir.
+* Node bekleyen bir şey göstermez. `account_nextIndex` yalnızca en iyi bloğun nonce'u artı sorduğunuz tek node'un hazır işlemleridir: önceki nonce'u bekleyen ya da başka bir node'da duran işlemleri görmez. Yani yüksek bir değer yeni ödemeyi engeller, eşit bir değer ise hiçbir şey kanıtlamaz; geç eklenmeyi dışlayan şey era penceresidir.
+
+Nonce cüzdanınızın işlemlerini gösteriyorsa bunlar ikili aramayla bulunur ve açtıkları kanal raporlanır. Diğer tüm durumlarda (bir varsayım kontrol edilemedi, durum budandı, çalıştırma örneklemek için çok uzundu, node geride) kontrol nedenini söyler ve yavaş blok taraması aynı pencereye kadar eskisi gibi çalışır. Bu karar için CLI cevabı ve bakiye hiçbir zaman kullanılmaz.
+
+Faucet talebi başarılı olduktan sonra transfer işlem hash'inden kanıtlanır: explorer'ın cevabı yalnızca nereye bakılacağını gösteren bir ipucudur, blok her zaman RPC'den okunur ve aynı hash'i ve transfer olaylarını içermelidir; ipucu yoksa en yeni bloklar önce okunur.
 
 İlk kanal hâlâ açıkken ikinci bir oturum engellenir. Kanal açma sonucu belirsizse ve taramada kanal bulunmazsa kayıt belirsiz kalır; sınırlı tarama geç gelen bir işlemin imkânsız olduğunu kanıtlamaz. Ne olduğunu salt okunur blockchain sorgularıyla kontrol edin. Bu komut hiçbir komutu beklemez ve hiçbir şeyi değiştirmez, bu yüzden başka bir terminalde oturum çalışırken de kullanabilirsiniz:
 

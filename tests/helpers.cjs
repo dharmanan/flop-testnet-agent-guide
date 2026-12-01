@@ -50,6 +50,30 @@ class FakeChain {
     this.fail = null;
     this.finReads = 0;
     this.jump = null;
+    this.nonces = new Map();
+    this.nextIdx = new Map();
+    this.liveness = new Map();
+    this.stats = { getBlock: 0, events: 0, nonceReads: 0 };
+  }
+  // A wallet's account nonce over time: setNonces(addr, [[fromBlock, nonce], ...]). Without it the fake chain
+  // reports no nonce at all, like a node that cannot answer, so older tests keep the slow path.
+  setNonces(addr, history) { this.nonces.set(addr, history); }
+  setNextIndex(addr, n) { this.nextIdx.set(addr, n); }
+  // Whether the account exists over time: setLiveness(addr, [[fromBlock, true|false], ...]). A reaped account reads as empty.
+  setLiveness(addr, history) { this.liveness.set(addr, history); }
+  aliveAt(addr, n) {
+    const h = this.liveness.get(addr);
+    if (!h) return true;
+    let v = h[0][1];
+    for (const [from, x] of h) if (n >= from) v = x;
+    return v;
+  }
+  nonceAt(addr, n) {
+    const h = this.nonces.get(addr);
+    if (!h) return undefined;
+    let v = h[0][1];
+    for (const [from, nonce] of h) if (n >= from) v = nonce;
+    return v;
   }
   // After `after` reads of the finalized header, the finalized block jumps to `fin` (and head follows).
   // This lets a test place events after the block where a session started.
@@ -67,6 +91,7 @@ class FakeChain {
   addModel(hash, name, status = 'Verified') { this.models.set(hash, { modelHash: hash, modelName: name, status }); }
 
   records(n) {
+    this.stats.events++;
     const b = this.blocks.get(n) || { events: [] };
     return b.events.map((e) => ({
       phase: { isApplyExtrinsic: e.idx !== null, asApplyExtrinsic: num(e.idx) },
@@ -80,7 +105,9 @@ class FakeChain {
     return {
       genesisHash: { toHex: () => self.genesis },
       registry: { findMetaError: () => ({ section: 'computeChannel', name: 'NotYet' }) },
-      rpc: { chain: {
+      rpc: {
+        system: { accountNextIndex: async (a) => { if (!self.nextIdx.has(a) && self.nonces.get(a) === undefined) throw Error('no nonce data'); return { toString: () => String(self.nextIdx.has(a) ? self.nextIdx.get(a) : self.nonceAt(a, self.head)) }; } },
+        chain: {
         getFinalizedHead: async () => `h${self.fin}`,
         getHeader: async (h) => {
           if (h === undefined) return { number: num(self.head) };
@@ -89,11 +116,15 @@ class FakeChain {
           return { number: num(self.fin) };
         },
         getBlockHash: async (n) => `h${n}`,
-        getBlock: async (h) => { const n = Number(String(h).slice(1)); return { block: { header: { hash: h }, extrinsics: self.block(n).extrinsics.map((x) => ({ hash: { toHex: () => x } })) } }; },
+        getBlock: async (h) => { self.stats.getBlock++; const n = Number(String(h).slice(1)); return { block: { header: { hash: h }, extrinsics: self.block(n).extrinsics.map((x) => ({ hash: { toHex: () => x } })) } }; },
       } },
       at: async (h) => ({ query: { ...self.api().query, system: {
         events: async () => self.records(Number(String(h).slice(1))),
-        account: async (a) => ({ data: { free: { toString: () => String(h === `h${self.fin}` ? acct(a).free : acct(a).latest) } } }),
+        account: async (a) => {
+          const nonce = self.nonceAt(a, Number(String(h).slice(1)));
+          if (nonce !== undefined) self.stats.nonceReads++;
+          return { ...(nonce === undefined ? {} : { nonce: { toString: () => String(nonce) } }), data: { free: { toString: () => String(!self.aliveAt(a, Number(String(h).slice(1))) ? 0n : (h === `h${self.fin}` ? acct(a).free : acct(a).latest)) } } };
+        },
       } } }),
       consts: { balances: { existentialDeposit: { toString: () => String(self.ed) } }, computeChannel: { unconsentedReservationTariff: { toString: () => String(self.tariff) } } },
       query: {
@@ -158,6 +189,7 @@ function installFakeCli(guideDir) {
   const script = `#!/usr/bin/env bash
 echo "$*" >> "$GUIDE_DIR/cli-args.log"
 echo "PW=\${FLOP_PW:+set}" >> "$GUIDE_DIR/cli-env.log"
+echo "RPCT=\${FLOP_RPC_TIMEOUT_MS:-}" >> "$GUIDE_DIR/cli-rpc.log"
 mode=$(head -n1 "$FAKE_QUEUE"); sed -i '1d' "$FAKE_QUEUE"
 TX="0x$(printf 'cd%.0s' {1..32})"
 case "$mode" in
