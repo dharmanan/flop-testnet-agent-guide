@@ -722,3 +722,31 @@ test('resumed claim checks balance and proof through one shared RPC connection',
   assert.equal((await claimFlow(h.deps)).outcome, 'finalized');
   assert.equal(sessions, 1); assert.equal(balanceReads, 1); assert.equal(proofReads, 1);
 });
+
+test('interrupting claim new preserves the previous refusal', async () => {
+  const st = {
+    status: 'refused',
+    nonce: '123',
+    attempts: 1,
+    baseline: '0',
+    baselineBlock: 1,
+    notBefore: 0,
+    waitKind: 'refused',
+    burstDone: true
+  };
+  const h = harness({
+    state: st,
+    allowNew: true,
+    prove: (hh) => {
+      hh.ac.abort();
+      return { found: false, interrupted: true };
+    }
+  });
+  h.deps.precheck = true;
+  const result = await claimFlow(h.deps);
+  assert.equal(result.exitCode, 130);
+  assert.equal(h.cliCalls.length, 0);
+  assert.deepEqual(h.state, st);
+  assert.match(h.logs.join('\n'), /nonce 123/);
+  assert.doesNotMatch(h.logs.join('\n'), /nonce null/);
+});

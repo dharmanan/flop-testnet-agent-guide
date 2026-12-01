@@ -24,7 +24,7 @@ function abortable(promise, signal) {
 }
 
 
-async function proveTransfer(api, { to, from, minAmount, txHash, fromBlock, checkpoint, onCheckpoint = () => {}, signal }) {
+async function proveTransfer(api, { to, from, minAmount, txHash, fromBlock, checkpoint, onCheckpoint = () => {}, onProgress = () => {}, signal }) {
   const read = (fn) => { if (signal?.aborted) throw abortError(); return abortable(retry(fn, (ms) => abortable(sleep(ms), signal)), signal); };
   if (!Number.isSafeInteger(fromBlock) || fromBlock < 0) return { found: false, complete: false, reason: 'No trustworthy starting block is known.' };
   const finHash = await read(() => api.rpc.chain.getFinalizedHead());
@@ -40,6 +40,7 @@ async function proveTransfer(api, { to, from, minAmount, txHash, fromBlock, chec
     start = checkpoint.block + 1;
   }
   const end = Math.min(head, start + MAX_FORWARD_BLOCKS - 1);
+  onProgress(`Checking blockchain transfers: blocks ${start} to ${end} (observed head: ${head}).`);
   for (let i = start; i <= end; i += SCAN_BATCH) {
     const ns = Array.from({ length: Math.min(SCAN_BATCH, end - i + 1) }, (_, j) => i + j);
     const batch = await Promise.all(ns.map(async (n) => {
@@ -63,6 +64,7 @@ async function proveTransfer(api, { to, from, minAmount, txHash, fromBlock, chec
     }
     if (signal?.aborted) throw abortError();
     if (finalizedCheckpoint) await onCheckpoint(finalizedCheckpoint);
+    onProgress(`Transfer scan: ${Math.min(i + SCAN_BATCH - 1, end)} / ${end}`);
   }
   // Ensure the snapshot of the unfinalized tip was not replaced while scanning.
   if (hashString(await read(() => api.rpc.chain.getBlockHash(head))) !== tipHash) throw Error('Chain reorganized during transfer scan.');

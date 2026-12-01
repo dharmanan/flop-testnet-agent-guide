@@ -333,9 +333,15 @@ async function claimFlow(d) {
   };
   const interrupted = () => {
     // A single attempt that was stopped while it ran may still have reached the faucet, so the cooldown applies.
+    if (!sentRequest && (!d.state.nonce || d.state.status === 'refused')) {
+      say(d.state.nonce
+        ? `Stopped before sending a new request. Previous refusal preserved (nonce ${d.state.nonce}).`
+        : 'Stopped before sending a request. No claim was created.');
+      return outcome('interrupted', 130);
+    }
     const cool = single && sentRequest;
     save({ status: d.state.status === 'included' ? 'included' : 'pending', notBefore: Math.max(Number(d.state.notBefore) || 0, d.now() + (cool ? CLAIM_COOLDOWN : CLAIM_MIN_WAIT)), waitKind: cool ? 'uncertain' : (d.state.waitKind || 'between'), waitSource: d.state.waitSource || 'guide' });
-    say(`Stopped. Your claim record is saved (nonce ${nonce}). Run the same command later and it continues with this nonce.`);
+    say(`Stopped. Your claim record is saved (nonce ${d.state.nonce || nonce}). Run the same command later and it continues with this nonce.`);
     return outcome('interrupted', 130);
   };
   const showWait = (info) => { explainWait(d.state, info, d.now()).forEach((l) => say(l)); return outcome('waiting', 1); };
@@ -348,7 +354,7 @@ async function claimFlow(d) {
     try {
       const proofKey = [signer, String(threshold), d.state.txHash || '', fromBlock].join('|');
       const checkpoint = d.state.proofKey === proofKey ? d.state.proofCheckpoint : null;
-      const p = await d.proveTransfer({ from: signer, minAmount: threshold, txHash: d.state.txHash, txBlock: d.state.txBlock, fromBlock, checkpoint, signal: d.signal, onCheckpoint: (next) => save({ proofCheckpoint: next, proofKey }) }, api);
+      const p = await d.proveTransfer({ from: signer, minAmount: threshold, txHash: d.state.txHash, txBlock: d.state.txBlock, fromBlock, checkpoint, signal: d.signal, onProgress: say, onCheckpoint: (next) => save({ proofCheckpoint: next, proofKey }) }, api);
       return p;
     } catch (e) {
       if (e.name === 'AbortError' || d.signal?.aborted) return { found: false, interrupted: true };
