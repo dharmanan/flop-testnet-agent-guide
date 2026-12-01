@@ -690,3 +690,35 @@ test('HTTP 429 always preserves the nonce and obeys absolute server times', asyn
   const h = harness({ start: T0, cli: [cliErr({ code: 'RATE_LIMITED', reason: 'agent_daily_cap', status: 429, next_eligible_at: later })] });
   await claimFlow(h.deps); assert.equal(h.state.notBefore, T0 + 7200000); assert.equal(h.cliCalls.length, 1);
 });
+
+test('local CLI errors show a cleaned message without claiming the request was unpaid', async () => {
+  process.env.FLOP_PW = 'secret-for-redaction';
+  try {
+    const h = harness({ cli: [cliErr({ code: 'INVALID_INPUT', message: 'release check failed \u001b[31m secret-for-redaction' })] });
+    assert.equal((await claimFlow(h.deps)).outcome, 'stopped');
+    const out = h.logs.join('\n');
+    assert.match(out, /CLI message: release check failed/);
+    assert.doesNotMatch(out, /secret-for-redaction|\u001b/);
+    assert.match(out, /does not establish whether a request reached/);
+    assert.equal(h.state.status, 'pending'); assert.equal(h.cliCalls.length, 1);
+  } finally { delete process.env.FLOP_PW; }
+});
+
+test('an interrupted chain scan keeps the nonce and checkpoint and sends no request', async () => {
+  const st = { status: 'pending', nonce: '123', baseline: '0', baselineBlock: 1, attempts: 1, proofCheckpoint: { block: 5, hash: 'abc' } };
+  const h = harness({ state: st, prove: (hh) => { hh.ac.abort(); return { found: false, interrupted: true }; } });
+  const result = await claimFlow(h.deps);
+  assert.equal(result.exitCode, 130); assert.equal(h.cliCalls.length, 0);
+  assert.equal(h.state.nonce, '123'); assert.deepEqual(h.state.proofCheckpoint, st.proofCheckpoint);
+});
+
+test('resumed claim checks balance and proof through one shared RPC connection', async () => {
+  const st = { status: 'pending', nonce: '123', baseline: '0', baselineBlock: 1, attempts: 1, notBefore: 0 };
+  const h = harness({ state: st, cli: [cliOk()] });
+  const api = {}; let sessions = 0; let balanceReads = 0; let proofReads = 0;
+  h.deps.withClaimApi = async (fn) => { sessions++; return fn(api); };
+  h.deps.getBalance = async (actual) => { assert.equal(actual, api); balanceReads++; return { latest: 0n, finalized: 0n, block: 10 }; };
+  h.deps.proveTransfer = async (_options, actual) => { if (actual) { assert.equal(actual, api); proofReads++; return { found: false, complete: true }; } return FINAL; };
+  assert.equal((await claimFlow(h.deps)).outcome, 'finalized');
+  assert.equal(sessions, 1); assert.equal(balanceReads, 1); assert.equal(proofReads, 1);
+});

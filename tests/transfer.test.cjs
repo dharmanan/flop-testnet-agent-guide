@@ -42,3 +42,27 @@ test('transaction hash must match the extrinsic containing the transfer', async 
   assert.equal((await proveTransfer(chain.api(), { ...args, fromBlock: 9, txHash: hex('b') })).found, false);
   assert.equal((await proveTransfer(chain.api(), { ...args, fromBlock: 9, txHash: hex('a') })).found, true);
 });
+
+test('cancellation during a stalled RPC stops without advancing the checkpoint', async () => {
+  const chain = new FakeChain({ head: 12, fin: 10 });
+  const api = chain.api(); const controller = new AbortController(); let checkpoints = 0;
+  api.rpc.chain.getFinalizedHead = () => new Promise(() => {});
+  const pending = proveTransfer(api, { ...args, signal: controller.signal, onCheckpoint: () => { checkpoints++; } });
+  controller.abort();
+  await assert.rejects(pending, (e) => e.name === 'AbortError');
+  assert.equal(checkpoints, 0);
+});
+
+test('aborted scan cannot save a checkpoint after pending RPC results return', async () => {
+  const chain = new FakeChain({ head: 12, fin: 10 });
+  const api = chain.api(); const controller = new AbortController(); let saved = 0;
+  const original = api.rpc.chain.getBlockHash;
+  let unblock;
+  api.rpc.chain.getBlockHash = async (n) => { if (n === 9) await new Promise((r) => { unblock = r; }); return original(n); };
+  const pending = proveTransfer(api, { ...args, fromBlock: 9, signal: controller.signal, onCheckpoint: () => { saved++; } });
+  while (!unblock) await new Promise((r) => setImmediate(r));
+  controller.abort();
+  await assert.rejects(pending, (e) => e.name === 'AbortError');
+  unblock(); await new Promise((r) => setImmediate(r));
+  assert.equal(saved, 0);
+});

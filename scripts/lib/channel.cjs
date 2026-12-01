@@ -35,14 +35,15 @@ const toPlain = (r) => ({
 // Events of one block. Reading the raw storage and decoding it here needs two requests per block and is
 // several times faster than api.at, which matters against the rate limited public RPC. If decoding fails
 // (for example across a runtime upgrade) the slower api.at path is used.
-async function blockEvents(api, n, pinnedHash) {
+async function blockEvents(api, n, pinnedHash, signal) {
   const hash = pinnedHash ?? await retry(() => api.rpc.chain.getBlockHash(n));
   if (api.rpc.state && api.rpc.state.getStorage && api.createType && api.query.system.events.key) {
     try {
       const raw = await retry(() => api.rpc.state.getStorage(api.query.system.events.key(), hash));
       return api.createType('Vec<FrameSystemEventRecord>', raw.unwrap()).map(toPlain);
-    } catch { /* fall back below */ }
+    } catch (e) { if (signal?.aborted) throw Object.assign(new Error('Transfer scan interrupted.'), { name: 'AbortError' }); /* fall back below */ }
   }
+  if (signal?.aborted) throw Object.assign(new Error('Transfer scan interrupted.'), { name: 'AbortError' });
   const at = await retry(() => api.at(hash));
   return (await retry(() => at.query.system.events())).map(toPlain);
 }

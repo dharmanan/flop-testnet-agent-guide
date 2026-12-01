@@ -10,7 +10,7 @@ const { GENESIS, RPC, FAUCET, TENSORMESH_URL, TENSORMESH_PICK_URL, MINERS_URL, L
   MAX_TOKENS, MAX_DURATION, MODEL_RE, UNIT, parseFlop, fmt, rawNum, hex64, sleep, clean, utc, retry, lib, normalize } = require('./lib/common.cjs');
 const M = require('./lib/miners.cjs');
 const CH = require('./lib/channel.cjs');
-const { proveTransfer } = require('./lib/transfer.cjs');
+const { proveTransfer, abortable } = require('./lib/transfer.cjs');
 
 const D = process.env.GUIDE_DIR;
 if (!D) { console.error('GUIDE_DIR is not set. Run this through scripts/agent.sh.'); process.exit(1); }
@@ -80,10 +80,16 @@ async function realConnect() {
 const hooks = { fetchJson: realFetchJson, connect: realConnect };
 const fetchJson = (u, l) => hooks.fetchJson(u, l);
 
-async function withApi(fn) {
-  const api = await hooks.connect();
+async function withApi(fn, signal) {
+  let abandoned = false;
+  const connection = hooks.connect();
+  connection.then((api) => { if (abandoned) api.disconnect().catch(() => {}); }, () => {});
+  let api;
+  try { api = await abortable(connection, signal); }
+  catch (e) { abandoned = true; throw e; }
   try { return await fn(api); } finally { await api.disconnect(); }
 }
+
 async function balances(api, addr) {
   const hash = await retry(() => api.rpc.chain.getFinalizedHead());
   const number = (await retry(() => api.rpc.chain.getHeader(hash))).number.toNumber();
@@ -268,11 +274,15 @@ function classifyClaim(r, now = Date.now()) {
   const reason = e.reason || '', code = e.code || '';
   const serverWait = Math.max(Number.isFinite(e.retry_after_seconds) && e.retry_after_seconds >= 0 ? e.retry_after_seconds * 1000 : 0, ...[e.next_eligible_at, e.next_free_at].map((v) => typeof v === 'string' && Number.isFinite(Date.parse(v)) ? Math.max(0, Date.parse(v) - now) : 0));
   const details = clean([code, reason, e.status && 'HTTP ' + e.status].filter(Boolean).join(', '), 120);
+  const rawMessage = typeof e.message === 'string' ? e.message : '';
+  const password = process.env.FLOP_PW;
+  const message = clean(password ? rawMessage.split(password).join('[redacted]') : rawMessage, 600);
   // HTTP 429 always stops the automatic attempts. `rate` tells the caller to apply the cooldown when the faucet gave no time.
   const rate = e.status === 429 || code === 'RATE_LIMITED';
-  const stop = (keep, text, why, limit = null) => ({ kind: 'stop', keep, text, why, limit, rate, serverWait, details });
-  const retryable = (text) => ({ kind: 'retry', text, serverWait, details });
+  const stop = (keep, text, why, limit = null) => ({ kind: 'stop', keep, text, why, limit, rate, serverWait, details, message });
+  const retryable = (text) => ({ kind: 'retry', text, serverWait, details, message });
   if (r.code === 0) return retryable('The faucet answer was incomplete, so the result is uncertain.');
+  if (code === 'INVALID_INPUT') return stop('keep', 'The CLI reported INVALID_INPUT. This alone does not establish whether a request reached the faucet.');
   if (reason === 'daily_cap') return stop('keep', 'The faucet shared daily limit is full right now. Nothing was paid.', LIMIT_WHY.daily_cap, 'daily_cap');
   if (reason === 'agent_daily_cap') return stop('keep', 'This wallet reached the per wallet limit of the faucet. Nothing was paid.', LIMIT_WHY.agent_daily_cap, 'agent_daily_cap');
   if (reason === 'ip_cooldown') return stop('keep', 'The faucet is not accepting requests from your IP address right now. Nothing was paid.', LIMIT_WHY.ip_cooldown, 'ip_cooldown');
@@ -332,15 +342,16 @@ async function claimFlow(d) {
 
   // Looks for the faucet's transfer on the chain. A balance that went up is never enough on its own. Blocks that were
   // already searched are remembered, so a check after a long wait only reads the new blocks.
-  const tryProve = async () => {
+  const tryProve = async (api) => {
     let fromBlock = d.state.baselineBlock;
     if (!Number.isSafeInteger(fromBlock) || fromBlock < 0) return { found: false, error: true, reason: 'No trustworthy starting block is known.' };
     try {
       const proofKey = [signer, String(threshold), d.state.txHash || '', fromBlock].join('|');
       const checkpoint = d.state.proofKey === proofKey ? d.state.proofCheckpoint : null;
-      const p = await d.proveTransfer({ from: signer, minAmount: threshold, txHash: d.state.txHash, txBlock: d.state.txBlock, fromBlock, checkpoint, onCheckpoint: (next) => save({ proofCheckpoint: next, proofKey }) });
+      const p = await d.proveTransfer({ from: signer, minAmount: threshold, txHash: d.state.txHash, txBlock: d.state.txBlock, fromBlock, checkpoint, signal: d.signal, onCheckpoint: (next) => save({ proofCheckpoint: next, proofKey }) }, api);
       return p;
-    } catch {
+    } catch (e) {
+      if (e.name === 'AbortError' || d.signal?.aborted) return { found: false, interrupted: true };
       return { found: false, error: true, reason: 'The chain could not be read for the proof.' };
     }
   };
@@ -372,31 +383,37 @@ async function claimFlow(d) {
 
   // Before any further faucet attempt the chain is searched for the funding. A higher balance alone is not accepted.
   const checkBeforeAttempt = async () => {
-    lastBal = (await d.getBalance().catch(() => null)) || lastBal;
-    const p = await tryProve();
-    if (p.found || p.error) return p;
-    if (p.complete !== true) return { error: true, reason: p.reason || 'The transfer scan is incomplete.' };
-    if (d.state.baseline !== undefined && seenBalance(lastBal, target())) {
-      say('A higher balance alone is not accepted as proof, and no faucet transfer was found yet. The same claim (same nonce) is checked with the faucet instead.');
-    }
-    return null;
+    const check = async (api) => {
+      lastBal = (await d.getBalance(api).catch(() => null)) || lastBal;
+      if (d.signal?.aborted) return { interrupted: true };
+      if (d.state.baseline === undefined && lastBal) save({ baseline: lastBal.latest.toString(), baselineNote: 'taken when this record was resumed; no historical scan start is known' });
+      const p = await tryProve(api);
+      if (p.found || p.error || p.interrupted) return p;
+      if (p.complete !== true) return { error: true, reason: p.reason || 'The transfer scan is incomplete.' };
+      if (d.state.baseline !== undefined && seenBalance(lastBal, target())) {
+        say('A higher balance alone is not accepted as proof, and no faucet transfer was found yet. The same claim (same nonce) is checked with the faucet instead.');
+      }
+      return null;
+    };
+    try { return d.withClaimApi ? await d.withClaimApi(check) : await check(); }
+    catch { return { error: true, reason: 'The chain could not be read for the proof.' }; }
   };
 
   if (resuming) {
     say(`Found an unfinished claim (nonce ${nonce}). The same nonce is used. A new nonce is never created for it.`);
     if (d.allowNew) say('The request for a new claim is ignored while this claim is unfinished.');
-    lastBal = await d.getBalance().catch(() => null);
-    if (st.baseline === undefined && lastBal) save({ baseline: lastBal.latest.toString(), baselineNote: 'taken when this record was resumed; no historical scan start is known' });
     if (d.state.baseline === undefined) say('Note: no starting balance was saved for this claim, so only transfer records can confirm it.');
     // The time of the last attempt of an old record is its update time, so it is kept before anything else is saved.
     if (wait0.legacy) save({ lastAttemptAt: iso(wait0.lastAttempt) });
     const found = await checkBeforeAttempt();
+    if (found?.interrupted || d.signal?.aborted) return interrupted();
     if (found?.error) { say('The chain proof could not be checked. No faucet request was sent. Try again later.'); return outcome('stopped', 1); }
     if (found) return confirm(found);
     if (wait0.until > d.now()) return showWait(wait0);
   } else {
     if (st.status === 'refused' && d.allowNew) {
       const found = await checkBeforeAttempt();
+      if (found?.interrupted || d.signal?.aborted) return interrupted();
       if (found?.error) { say('The chain proof could not be completed. No new claim was sent.'); return outcome('stopped', 1); }
       if (found) return confirm(found);
     }
@@ -439,6 +456,7 @@ async function claimFlow(d) {
       if (left > 0) await waitFor(left);
       if (d.signal?.aborted) return interrupted();
       const found = await checkBeforeAttempt();
+      if (found?.interrupted || d.signal?.aborted) return interrupted();
       if (found?.error) { say('The chain proof could not be checked. No faucet request was sent. Try again later.'); return outcome('stopped', 1); }
       if (found) return confirm(found);
     }
@@ -472,6 +490,7 @@ async function claimFlow(d) {
       say(c.text);
       if (c.why) say(c.why);
       if (c.details) say('Details: ' + c.details);
+      if (c.message) say('CLI message: ' + c.message);
       if (c.why && c.keep !== 'refuse') {
         say(c.serverWait
           ? `The faucet asks you to wait ${Math.ceil(c.serverWait / 60000)} minutes.`
@@ -486,6 +505,7 @@ async function claimFlow(d) {
     save({ everUncertain: true });
     say(c.text);
     if (c.details) say('Details: ' + c.details);
+    if (c.message) say('CLI message: ' + c.message);
     if (i === planned - 1) {
       // The last attempt of this run was unclear: at least 30 minutes before the next one, longer if the faucet asks.
       const waitMs = Math.max(c.serverWait || 0, CLAIM_COOLDOWN);
@@ -531,8 +551,9 @@ const claimDeps = (addr, stop, args) => ({
   readState: () => readJson('claim.json'),
   writeState: (v) => writeJson('claim.json', v),
   fetchLimits: async () => { const r = await fetchJson(FAUCET + '/limits', 'The faucet'); if (!r.ok || !r.json) throw Error('no limits'); return r.json; },
-  getBalance: () => withApi((api) => balances(api, addr)),
-  proveTransfer: (o) => withApi((api) => proveTransfer(api, { to: addr, ...o })),
+  withClaimApi: (fn) => withApi(fn, stop.signal),
+  getBalance: (api) => api ? abortable(balances(api, addr), stop.signal) : withApi((a) => abortable(balances(a, addr), stop.signal), stop.signal),
+  proveTransfer: (o, api) => api ? proveTransfer(api, { to: addr, ...o }) : withApi((a) => proveTransfer(a, { to: addr, ...o }), stop.signal),
 });
 
 // Runs before the YES question and the password. It sends nothing and needs no password: it looks for funds that
@@ -546,7 +567,7 @@ async function claimCheck(args = []) {
   } finally {
     stop.release();
   }
-  process.exitCode = result.outcome === 'ready' ? 0 : 3;
+  process.exitCode = result.outcome === 'ready' ? 0 : result.exitCode === 130 ? 130 : 3;
 }
 
 async function claim(args = []) {
