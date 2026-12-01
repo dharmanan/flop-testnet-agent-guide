@@ -8,7 +8,8 @@ MODULES="${FLOP_TEST_NODE_MODULES:-}"
 if [[ -z "$MODULES" ]]; then
   TMP=$(mktemp -d)
   trap 'rm -rf "$TMP"' EXIT
-  npm install --prefix "$TMP" --ignore-scripts --no-audit --no-fund --loglevel=error @polkadot/api@17.0.2
+  cp -- "$ROOT/package.json" "$ROOT/package-lock.json" "$TMP/"
+  npm ci --prefix "$TMP" --ignore-scripts --no-audit --no-fund --loglevel=error
   MODULES="$TMP/node_modules"
 fi
 cd "$ROOT"

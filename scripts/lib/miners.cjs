@@ -91,20 +91,39 @@ async function tayadesuMiners({ fetchJson, minersUrl, liveUrl }) {
 
 // On-chain verification
 
-async function chainFacts(api, miner, modelHash) {
+// Registry names are bounded byte vectors; RPC codecs may render them as UTF-8 or hex.
+function chainName(value) {
+  if (typeof value === 'string' && /^0x(?:[0-9a-f]{2})*$/i.test(value)) return Buffer.from(value.slice(2), 'hex').toString('utf8');
+  if (Array.isArray(value) && value.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) return Buffer.from(value).toString('utf8');
+  return typeof value === 'string' ? value : '';
+}
+
+async function chainFacts(api, miner, modelHash, modelName) {
   const human = (o) => (o && o.isSome ? o.unwrap().toHuman() : null);
+  const finalized = await api.rpc.chain.getFinalizedHead();
+  const at = await api.at(finalized);
   const [mi, cap, rate, model] = await Promise.all([
-    api.query.minerStaking.miners(miner),
-    api.query.hwCalibration.benchmarkBurstCaps(miner),
-    api.query.computeChannel.minerCapacityReservationRate(miner),
-    modelHash ? api.query.modelRegistry.models(modelHash) : Promise.resolve(null),
+    at.query.minerStaking.miners(miner),
+    at.query.hwCalibration.benchmarkBurstCaps(miner),
+    at.query.computeChannel.minerCapacityReservationRate(miner),
+    modelHash ? at.query.modelRegistry.models(modelHash) : Promise.resolve(null),
   ]);
+  let resolvedModel = model ? human(model) : undefined;
+  let resolvedHash = modelHash;
+  if (!modelHash) {
+    const entries = await at.query.modelRegistry.models.entries();
+    const matches = entries.map(([, value]) => human(value)).filter((v) => v && chainName(v.modelName).toLowerCase() === modelName.toLowerCase());
+    if (matches.length !== 1 || !hex64(matches[0].modelHash)) throw Error('the model name does not resolve to one registered hash');
+    resolvedHash = String(matches[0].modelHash).toLowerCase();
+    resolvedModel = human(await at.query.modelRegistry.models(resolvedHash));
+    if (!resolvedModel || String(resolvedModel.modelHash).toLowerCase() !== resolvedHash || chainName(resolvedModel.modelName).toLowerCase() !== modelName.toLowerCase()) throw Error('the model hash does not match its registry entry');
+  }
   return {
     miner: human(mi),
     cap: cap.isSome ? BigInt(cap.unwrap().capGflopsPerSec.toString()) : null,
     rate: rate.isSome ? BigInt(rate.unwrap().toString()) : null,
     tariff: BigInt(api.consts.computeChannel.unconsentedReservationTariff.toString()),
-    model: model ? human(model) : undefined,
+    model: resolvedModel, modelHash: resolvedHash,
   };
 }
 
@@ -120,19 +139,19 @@ function checkFacts(f, c, escrow, durationBlocks = MAX_DURATION) {
     chainMin = rate * BigInt(durationBlocks) * f.tariff;
     if (escrow < chainMin) reasons.push(`the escrow is below the chain minimum of ${fmt(chainMin)} FLOP for this miner`);
   }
-  if (c.modelHash) {
+  {
     if (!f.model) reasons.push('the model hash is not registered on chain');
     else {
       if (String(f.model.status) !== 'Verified') reasons.push('the model is not verified on chain');
-      if (String(f.model.modelHash).toLowerCase() !== c.modelHash) reasons.push('the model hash on chain differs');
-      if (String(f.model.modelName).toLowerCase() !== c.model.toLowerCase()) reasons.push('the model name on chain differs from the advertised model');
+      if (!hex64(f.model.modelHash) || (c.modelHash && String(f.model.modelHash).toLowerCase() !== c.modelHash)) reasons.push('the model hash on chain differs');
+      if (chainName(f.model.modelName).toLowerCase() !== c.model.toLowerCase()) reasons.push('the model name on chain differs from the advertised model');
     }
   }
-  return { ok: reasons.length === 0, reasons, chainMin };
+  return { ok: reasons.length === 0, reasons, chainMin, modelHash: f.modelHash || c.modelHash };
 }
 
 async function verifyOnChain(api, c, escrow) {
-  try { return checkFacts(await chainFacts(api, c.miner, c.modelHash), c, escrow); } catch (e) {
+  try { return checkFacts(await chainFacts(api, c.miner, c.modelHash, c.model), c, escrow); } catch (e) {
     return { ok: false, reasons: ['the chain records could not be read (' + clean(e.message, 80) + ')'], chainMin: null };
   }
 }
@@ -158,7 +177,7 @@ async function selectSession({ free, modelArg, getTensormesh, getTayadesu, getHi
       if (escrow === null || free < escrow + FEE_RESERVE) continue;
       if (tries++ >= MAX_VERIFY_TRIES) break;
       const v = await verify(c, escrow);
-      if (v.ok) return { c, escrow, v };
+      if (v.ok && hex64(v.modelHash || c.modelHash)) return { c: { ...c, modelHash: v.modelHash || c.modelHash }, escrow, v };
       notes.push(`${label} ${c.name} (${c.model}) was skipped: ${v.reasons.join('; ')}.`);
     }
     return null;
@@ -240,6 +259,7 @@ async function revalidate({ plan, getTensormesh, getTayadesu, getHint, verify })
       return { ok: false, reason: 'The miner is busy or now asks for more than the planned escrow.' };
     }
     const v = await verify(c, escrow);
+    if (v.ok && (!hex64(plan.modelHash) || v.modelHash !== plan.modelHash)) return { ok: false, reason: 'The registered model hash changed since the proposal.' };
     return v.ok ? { ok: true } : { ok: false, reason: 'On chain check failed: ' + v.reasons.join('; ') + '.' };
   } catch (e) {
     return { ok: false, reason: 'The miner could not be rechecked (' + clean(e.message, 100) + ').' };

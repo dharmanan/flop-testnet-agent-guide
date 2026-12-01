@@ -26,9 +26,11 @@ Paste each command into the terminal and press Enter. Wait for it to finish befo
 bash scripts/agent.sh setup
 ```
 
-This takes about a minute. It installs FLOP CLI 0.10.5 and the library that reads blockchain data. It needs Node.js 22 or newer, which a normal Codespace already has. At the end you should see the CLI version and `Setup finished`.
+This takes about a minute. It installs FLOP CLI 0.10.5 and the library that reads blockchain data. It needs Node.js 22 or newer, which a normal Codespace already has. At the end you should see the CLI version and `Setup finished`. Setup uses `npm ci` with the repository’s `package-lock.json` to install the same locked dependency versions into `~/.flop/agent-guide/tools`. Package lifecycle scripts are disabled. Running setup again replaces that tools directory’s `node_modules` with the locked installation.
 
 Everything the guide saves goes into `~/.flop/agent-guide` inside your Codespace. If you stop the Codespace and open it again, your wallet and progress are still there and you don't repeat the setup. If you delete the Codespace, they are gone.
+
+![Dependency setup](images/07-dependency-setup.png)
 
 ![Agent environment and balance after my own session](images/01-agent-environment.png)
 
@@ -75,6 +77,8 @@ bash scripts/agent.sh balance
 
 A new wallet shows `Finalized balance: 0 FLOP`.
 
+![Encrypted wallet creation](images/08-wallet-creation.png)
+
 ## 4. Get Testnet FLOP from the faucet
 
 ```bash
@@ -98,20 +102,20 @@ Type YES in capital letters, then enter your wallet password. You are asked for 
 The script sends one claim and then looks at the result:
 
 * If the faucet accepts it, the script does not trust a higher balance alone. It looks for the faucet's transfer on the blockchain: sent from the faucet's own address to your wallet, for at least the grant amount. You see `FINALIZED` when that transfer is in a finalized block, `INCLUDED` when it is in a block that is not final yet, and `NOT CONFIRMED` when the faucet said yes but the transfer is not on the chain yet. The script checks for a few minutes and tells you which one it reached.
-* If the answer is unclear (HTTP 503, `grant_pending`, a busy faucet or a timeout), the script does not create a new claim. It keeps the claim number (called a nonce) in a file and sends the same claim again, up to 5 attempts in total, with at least 2 minutes between attempts. If the faucet asks for a longer wait, the script waits that long. If it asks for more than 15 minutes, the script stops and saves the time you can try again. Before every attempt it also checks your balance on the blockchain. A balance that went up makes the script look for the transfer record first, and without a record it asks the faucet about the same claim instead of believing the balance.
+* If the answer is unclear (an unknown HTTP 503 outcome, a plain “Faucet busy; retry with the same nonce” message, `grant_pending`, or a timeout), the script does not create a new claim. It keeps the claim number (called a nonce) in a file and sends the same claim again, up to 5 attempts in total, with at least 2 minutes between attempts. If the faucet asks for a longer wait, the script waits that long. If it asks for more than 15 minutes, the script stops and saves the time you can try again. Before every repeat it checks the chain for the funding; a failed or incomplete scan blocks the request. A long scan saves finalized progress and may need another run. Unfinalized blocks are checked again to handle reorganizations. It also checks your balance on the blockchain. A balance that went up makes the script look for the transfer record first, and without a record it asks the faucet about the same claim instead of believing the balance.
 * If the faucet clearly says no, the script stops right away and does not retry. This covers a full daily limit, a closed faucet, a wallet that reached its own limit, a cooldown and similar answers. A wrong password or a different network also stop everything before anything is sent. The script names the reason of the wait, because the restrictions are different things:
-  * **IP address cooldown** (HTTP 429, `RATE_LIMITED`, `ip_cooldown`): the faucet limits how often one network address can request funds. It is not about your wallet.
-  * **Wallet cooldown**: your wallet has to wait between requests, whatever connection it uses.
+  * **IP address cooldown** (when the reason is `ip_cooldown`): the faucet limits how often one network address can request funds. It is not about your wallet.
+  * **Wallet limits** are separate from IP limits. The exact wallet cooldown reason codes have not been verified.
   * **Per wallet limit**: your wallet reached the amount allowed per wallet in a rolling 24 hours.
   * **Daily distribution limit**: the faucet gave out its total for the day to all users together.
 
-  In all four cases nothing is paid and your nonce stays in your record. If the faucet states how long to wait, the script says so. If it does not, the time the script prints (in UTC) is only its own minimum, not a time the faucet promised. A reason the script does not know is shown as the faucet reported it, without a guessed cause.
+  For a definite refusal, the faucet reports that nothing was paid and your nonce stays in your record. If the faucet states how long to wait, the script says so. If it does not, the time the script prints (in UTC) is only its own minimum, not a time the faucet promised. A reason the script does not know is shown as the faucet reported it, without a guessed cause.
 * If the faucet says a claim failed and nothing was paid, the script marks the claim as refused and stops. It keeps the old nonce in your claim record and never starts a new claim by itself. If you decide to start a fresh one, run `bash scripts/agent.sh claim new`.
 * Press Ctrl+C at any time to stop safely. Your claim record stays in place, and the next `claim` command continues with the same nonce.
 
-Nonce records are never deleted. Older claims move to a history list inside the same file. The FLOP CLI documents that repeating a claim with the same nonce reads the earlier claim back. FLOP's own docs also say a 503 is a refused or unconfirmed request and not a reason to create another wallet. Even so, don't run `claim` again and again by hand. The script already handles the retries.
+The current nonce stays in the claim record. Up to 20 older claims are kept in a history list in the same file. The FLOP CLI documents that repeating a claim with the same nonce reads the earlier claim back. FLOP's own docs also say a 503 is a refused or unconfirmed request and not a reason to create another wallet. Even so, don't run `claim` again and again by hand. The script already handles the retries.
 
-If the result is still unclear after 5 attempts, the script says so and keeps your claim record. Check your balance, wait a while and run `claim` again. It continues with the same nonce.
+If the result is still unclear after 5 attempts, the script keeps your claim record and waits at least 30 minutes before one attempt per later run. This is a client-side precaution, not a FLOP rule. Check your balance, wait a while and run `claim` again. It continues with the same nonce.
 
 ```bash
 bash scripts/agent.sh balance
@@ -132,7 +136,15 @@ Finalized balance: 1 FLOP
 * The automatic retry loop was verified live with a refill claim: five attempts, one nonce, 120 seconds apart, one password and one YES. A successful automatic funding through this loop has not been verified live yet.
 * After my first inference had settled, my refill claim (nonce 1796079799549) still returned HTTP 503, and it did not change after the inference either. The faucet describes the 10 FLOP refill as available after a grant was spent in a settled session. I could not confirm when a refill really becomes available. Plan your first session with the 1 FLOP you receive, and treat a refill as a bonus, not as a given.
 
-<!-- Screenshots missing, not in the repository yet: images/09-faucet-reconciliation.png, images/09-faucet-funding.png -->
+
+
+The later refill request returned HTTP 429, `RATE_LIMITED`, `ip_cooldown`; its cause was not established. A 429 stops automatic retries and says nothing about refill eligibility. An HTTP 503 can be uncertain, in which case the script keeps the same nonce. The official CLI classifies a structured `FAUCET_REFUSED` with reason `faucet_busy` as unpaid. For a matching nonce with no earlier uncertain result, the script records the refusal; after the required wait and a complete chain check, `claim new` can start a claim with a higher nonce. If an earlier outcome was uncertain or the nonce does not match, it keeps the original nonce.
+
+![Checking an uncertain faucet claim](images/09-faucet-reconciliation.png)
+
+![Successful first 1 FLOP funding](images/09-faucet-funding.png)
+
+![Earlier automatic retry behavior, shown as historical output](images/11-automatic-faucet-retry.png)
 
 A command can report an error while the funds still arrive, so `balance` is always the final word. If your balance shows the grant but `claim` keeps reporting an unfinished claim, you can clear the local marker with `bash scripts/agent.sh funded`. Type CONFIRMED only when you see the funds in your balance. This changes nothing on the faucet, and the old nonce moves to the history list.
 
@@ -148,7 +160,7 @@ You don't enter any miner address, endpoint, model or amount. The script does th
 
 1. Reads your balance from the blockchain after checking the network's genesis hash.
 2. Reads the community miner lists and keeps only miners that pass its checks. Both sources are independent community services, not the official FLOP gateway. For wallets under 3.5 FLOP it looks at [TensorMesh](https://flop.tensormesh.app) first, because those miners accept a 0.9 FLOP escrow. The [Tayadesu directory](https://github.com/Tayadesu/flop-testnet-miners) stays as the alternative, and it is the first choice for 3.5 FLOP or more. A TensorMesh entry counts only when it is ready and its miner address, HTTPS endpoint, model, model hash, minimum escrow, turns and lifetime are all valid. A Tayadesu miner counts only when its static list and its live list agree.
-3. Checks every candidate on the blockchain. The miner must be registered, active and calibrated. For TensorMesh the model hash must be registered and verified, and its name must match. The escrow must also be at least the chain's minimum for that miner. In my read only check on December 1, 2026, 34 of the 39 listed TensorMesh miners passed this check for a 0.9 FLOP escrow. The other 5 had a chain minimum between about 1.3 and 1.5 FLOP, so the script skips them. The list changes over time.
+3. Checks every candidate on the blockchain. The miner must be registered, active and calibrated. For both sources the model must resolve to one registered, verified model hash and its name must match. Tayadesu’s model is resolved from the on-chain registry and the hash is checked again before payment. The escrow must also be at least the chain's minimum for that miner. In my read only check on December 1, 2026, 34 of the 39 listed TensorMesh miners passed this check for a 0.9 FLOP escrow. The other 5 had a chain minimum between about 1.3 and 1.5 FLOP, so the script skips them. The list changes over time.
 4. Never runs a command that a service sends back. It uses only the miner, endpoint and model of a validated entry, and builds the CLI call itself.
 5. Right before spending, checks everything again with fresh data, so a miner that changed in the meantime stops the run.
 6. Shows you what it plans to do.
@@ -182,7 +194,7 @@ While the session runs, the script prints what the blockchain shows, not guesses
 
 ![The miner I used and its payment requirements](images/03-miner-discovery.png)
 
-![Original terminal output from my first inference](images/04-verified-inference.png)
+![Reconstructed terminal output illustrating my first inference](images/04-verified-inference.png)
 
 In my first session, Qwen3 8B generated 64 tokens, one inference turn was verified and the payment settled.
 
@@ -192,11 +204,17 @@ In my first session, Qwen3 8B generated 64 tokens, one inference turn was verifi
 * A 0.9 FLOP session on the TensorMesh miner `edge-18` with Qwen3 14B worked: 1 verified turn, 64 completion tokens, cooperative settlement. I ran it directly with the official FLOP CLI, not through the `run` command of this guide. I checked it on the blockchain with this guide's verification code (read only): channel `0x71739c6bf3b2827fd4d8baf3a165426141a46448b8d2bdd0cdc909848aa52672`, settlement transaction `0x7cd1919ded5224d1416970e918d48ed350fa7ac8692efbf2d4ac3c81c9c34e34` in block 486645. The 0.9 FLOP payment went 0.765 FLOP to the miner, 0.126 FLOP as validator fee and 0.009 FLOP for audit, and 0.9 Agent vouchers were issued. The `assets.Issued` and `ledger.Issued` records describe that same issuance, so it counts once. My finalized balance afterwards was 0.066014988726923204 FLOP.
 * The automatic `run` flow of this guide, including the TensorMesh selection, has not been tested live yet. It was tested with a simulated chain and a fake CLI.
 
+![Tayadesu starter quota exhausted](images/10-starter-quota-exhausted.png)
+
+![TensorMesh inference with the official CLI](images/12-tensormesh-inference-success.png)
+
+![TensorMesh channel closed; this alone does not prove voucher issuance](images/13-tensormesh-channel-closed.png)
+
 ### If a session fails
 
 If a run ends with an error, the script shows the miner's complete message without cutting it, explains common cases in plain words (for example HTTP 402: the miner refused before doing any work, because the escrow was below its minimum or the starter places were used up) and then reads the blockchain. It reports the state of the channel, whether the escrow came back and how much your wallet paid in fees. It never opens a new channel by itself. To try again, run `bash scripts/agent.sh run` once more. It asks for your question, your YES and your password again.
 
-A second session is blocked while the first channel is still open. Check what happened with read only blockchain queries. This command never waits for another command and changes nothing, so you can use it while a session is running in another terminal:
+A second session is blocked while the first channel is still open. If the opening result is uncertain and a scan finds no channel, the record remains unresolved: a limited scan cannot prove that a late transaction is impossible. Check what happened with read only blockchain queries. This command never waits for another command and changes nothing, so you can use it while a session is running in another terminal:
 
 ```bash
 bash scripts/agent.sh status

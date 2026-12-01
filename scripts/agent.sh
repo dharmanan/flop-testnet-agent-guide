@@ -33,7 +33,9 @@ case "${1:-}" in
 setup)
   node -e 'if (+process.versions.node.split(".")[0] < 22) process.exit(1)' || fail 'Node.js 22 or newer is required.'
   command -v npm >/dev/null || fail 'npm is missing.'
-  npm install --prefix "$D/tools" --ignore-scripts --no-audit --no-fund --loglevel=error @flop-labs/cli@0.10.5 @polkadot/api@17.0.2
+  mkdir -p "$D/tools"
+  cp -- "$ROOT/../package.json" "$ROOT/../package-lock.json" "$D/tools/"
+  npm ci --prefix "$D/tools" --ignore-scripts --no-audit --no-fund --loglevel=error
   node -e 'require("@polkadot/api"); require("@polkadot/util-crypto")' || fail 'The blockchain library did not install correctly.'
   echo "FLOP CLI version: $("$CLI" --version)"
   echo 'Setup finished. Next: bash scripts/agent.sh wallet' ;;

@@ -35,8 +35,8 @@ const toPlain = (r) => ({
 // Events of one block. Reading the raw storage and decoding it here needs two requests per block and is
 // several times faster than api.at, which matters against the rate limited public RPC. If decoding fails
 // (for example across a runtime upgrade) the slower api.at path is used.
-async function blockEvents(api, n) {
-  const hash = await retry(() => api.rpc.chain.getBlockHash(n));
+async function blockEvents(api, n, pinnedHash) {
+  const hash = pinnedHash ?? await retry(() => api.rpc.chain.getBlockHash(n));
   if (api.rpc.state && api.rpc.state.getStorage && api.createType && api.query.system.events.key) {
     try {
       const raw = await retry(() => api.rpc.state.getStorage(api.query.system.events.key(), hash));
@@ -54,15 +54,18 @@ function describeNeed(ch, fin) {
   if (!ch) return { action: 'none', text: 'The channel does not exist on chain.' };
   if (ch.state === 'Closed') return { action: 'none', text: 'The channel is closed. Nothing is left to recover.' };
   if (ch.state === 'PendingAck') {
+    if (!Number.isSafeInteger(ch.ackDeadline) || ch.ackDeadline < 0) return { action: 'none', text: 'The acknowledgement deadline is unavailable; no recovery call can be selected.' };
     if (fin > ch.ackDeadline) return { action: 'expire_force_open', text: `The miner never acknowledged and the ack deadline (block ${ch.ackDeadline}) has passed. The escrow can be refunded now.` };
     return { action: 'wait', blocks: ch.ackDeadline - fin + 1, text: `Waiting for the miner to acknowledge. The refund becomes possible after block ${ch.ackDeadline}, about ${ch.ackDeadline - fin + 1} seconds from the last finalized block ${fin}.` };
   }
   if (ch.state === 'Open') {
+    if (!Number.isSafeInteger(ch.openedAt) || !Number.isSafeInteger(ch.maxDuration) || ch.openedAt < 0 || ch.maxDuration <= 0) return { action: 'none', text: 'The channel duration is unavailable; no recovery call can be selected.' };
     const end = ch.openedAt + ch.maxDuration;
     if (fin > end) return { action: 'timeout', text: `The channel is still Open after its maximum duration (block ${end}) without a settlement. The escrow can be refunded now.` };
     return { action: 'wait', blocks: end - fin + 1, text: `The channel is Open and still within its maximum duration. It can be refunded only after block ${end}, about ${end - fin + 1} seconds from the last finalized block ${fin}.` };
   }
   if (ch.state === 'Settling') {
+    if (!Number.isSafeInteger(ch.challengeEnd) || ch.challengeEnd < 0) return { action: 'none', text: 'The challenge deadline is unavailable; no recovery call can be selected.' };
     if (fin > ch.challengeEnd) return { action: 'finalize', text: `The settlement was posted and its challenge window (until block ${ch.challengeEnd}) has passed. It can be finalized now.` };
     return { action: 'wait', blocks: ch.challengeEnd - fin + 1, text: `The settlement was posted. It can be finalized after block ${ch.challengeEnd}, about ${ch.challengeEnd - fin + 1} seconds from now.` };
   }
@@ -72,8 +75,10 @@ function describeNeed(ch, fin) {
 // Verified facts about one channel: its state, what ended it and what it cost the wallet in fees.
 async function channelReport(api, channelId, addr, { from, deadlineBlocks = ACK_WINDOW_BLOCKS + MAX_DURATION + 200 } = {}) {
   const id = channelId.toLowerCase();
-  const ch = readChannel(await retry(() => api.query.computeChannel.channels(id)));
-  const fin = await finalizedNumber(api);
+  const finalizedHash = await retry(() => api.rpc.chain.getFinalizedHead());
+  const fin = (await retry(() => api.rpc.chain.getHeader(finalizedHash))).number.toNumber();
+  const at = await retry(() => api.at(finalizedHash));
+  const ch = readChannel(await retry(() => at.query.computeChannel.channels(id)));
   const out = { id, found: Boolean(ch), state: ch ? ch.state : 'Missing', escrow: ch ? ch.escrow : null, finalized: fin, events: [], fees: 0n, refunded: null, terminal: null, openBlock: null, foreign: false, scanned: null };
   if (!ch) return out;
   if (normalize(ch.agent) !== addr) { out.foreign = true; return out; }

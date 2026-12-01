@@ -26,9 +26,11 @@ Her komutu terminale yapıştırıp Enter'a basın. Bir komut bitmeden sonrakini
 bash scripts/agent.sh setup
 ```
 
-Bu işlem yaklaşık bir dakika sürer. FLOP CLI 0.10.5 ve blockchain verisini okumak için gereken kütüphane kurulur. Node.js 22 veya daha yenisi gerekir, normal bir Codespace'te zaten vardır. Sonunda CLI sürümünü ve `Setup finished` yazısını görmelisiniz.
+Bu işlem yaklaşık bir dakika sürer. FLOP CLI 0.10.5 ve blockchain verisini okumak için gereken kütüphane kurulur. Node.js 22 veya daha yenisi gerekir, normal bir Codespace'te zaten vardır. Sonunda CLI sürümünü ve `Setup finished` yazısını görmelisiniz. Kurulum, repository içindeki `package-lock.json` ile `npm ci` kullanarak kilitlenmiş bağımlılık sürümlerini `~/.flop/agent-guide/tools` altına kurar. Paket yaşam döngüsü scriptleri çalıştırılmaz. Kurulumu tekrar çalıştırmak, bu araç klasöründeki `node_modules` içeriğini kilitli kurulumla değiştirir.
 
 Rehberin kaydettiği her şey Codespace içindeki `~/.flop/agent-guide` klasörüne gider. Codespace'i durdurup tekrar açarsanız cüzdanınız ve ilerlemeniz yerinde durur, kurulumu yeniden yapmanız gerekmez. Codespace'i silerseniz hepsi silinir.
+
+![Bağımlılık kurulumu](images/07-dependency-setup.png)
 
 ![Agent ortamı ve kendi işlemimden sonraki bakiye](images/01-agent-environment.png)
 
@@ -75,6 +77,8 @@ bash scripts/agent.sh balance
 
 Yeni bir cüzdanda `Finalized balance: 0 FLOP` görürsünüz.
 
+![Şifreli cüzdan oluşturma](images/08-wallet-creation.png)
+
 ## 4. Faucet'ten testnet FLOP alalım
 
 ```bash
@@ -98,20 +102,20 @@ Büyük harflerle YES yazın, ardından cüzdan parolanızı girin. Bu iki bilgi
 Script bir talep gönderir ve sonucuna bakar:
 
 * Faucet talebi kabul ederse script yalnızca bakiyenin artmasına güvenmez. Faucet'in kendi adresinden cüzdanınıza, en az dağıtım tutarında yapılmış transferi blockchain üzerinde arar. Transfer kesinleşmiş bir blokta ise `FINALIZED`, bir blokta yer alıyor ama henüz kesinleşmediyse `INCLUDED`, faucet evet demiş ama transfer zincirde henüz yoksa `NOT CONFIRMED` yazar. Script birkaç dakika boyunca kontrol eder ve hangisine ulaştığını söyler.
-* Cevap belirsizse (HTTP 503, `grant_pending`, meşgul faucet ya da timeout) script yeni talep oluşturmaz. Talep numarasını (nonce) bir dosyada saklar ve aynı talebi yeniden gönderir. Toplam en fazla 5 deneme yapar ve denemeler arasında en az 2 dakika bekler. Faucet daha uzun bir bekleme isterse script o kadar bekler. 15 dakikadan uzun bir süre isterse script durur ve tekrar deneyebileceğiniz saati kaydeder. Her denemeden önce blockchain üzerindeki bakiyenize de bakar. Bakiye artmışsa önce transfer kaydını arar, kayıt yoksa bakiyeye inanmak yerine faucet'e aynı talebi sorar.
+* Cevap belirsizse (sonucu belirsiz HTTP 503, düz metin “Faucet busy; retry with the same nonce”, `grant_pending` ya da timeout) script yeni talep oluşturmaz. Talep numarasını (nonce) bir dosyada saklar ve aynı talebi yeniden gönderir. Toplam en fazla 5 deneme yapar ve denemeler arasında en az 2 dakika bekler. Faucet daha uzun bir bekleme isterse script o kadar bekler. 15 dakikadan uzun bir süre isterse script durur ve tekrar deneyebileceğiniz saati kaydeder. Her tekrardan önce zincirde fonlama aranır; tarama eksikse veya RPC hatası varsa istek gönderilmez. Uzun taramada kesinleşmiş ilerleme kaydedilir ve sonraki çalıştırmada devam edilir. Olası zincir reorganizasyonu için kesinleşmemiş bloklar yeniden taranır. Bakiyenize de bakılır. Bakiye artmışsa önce transfer kaydını arar, kayıt yoksa bakiyeye inanmak yerine faucet'e aynı talebi sorar.
 * Faucet açıkça hayır derse script hemen durur ve yeniden denemez. Dolu günlük limit, kapalı faucet, kendi limitine ulaşmış cüzdan, bekleme süresi (cooldown) ve benzeri cevaplar bu gruba girer. Yanlış parola ya da farklı bir ağ da, hiçbir şey gönderilmeden her şeyi durdurur. Kısıtlamalar farklı şeyler olduğu için script beklemenin nedenini adıyla yazar:
-  * **IP adresi cooldown'ı** (HTTP 429, `RATE_LIMITED`, `ip_cooldown`): faucet, tek bir ağ adresinin ne sıklıkla talep yapabileceğini sınırlar. Cüzdanınızla ilgili değildir.
-  * **Cüzdan cooldown'ı**: cüzdanınız, hangi bağlantıyı kullanırsa kullansın, talepler arasında beklemek zorundadır.
+  * **IP adresi cooldown'ı** (neden `ip_cooldown` olduğunda): faucet, tek bir ağ adresinin ne sıklıkla talep yapabileceğini sınırlar. Cüzdanınızla ilgili değildir.
+  * **Cüzdan limitleri** IP limitinden ayrıdır. Cüzdan cooldown neden kodları doğrulanmamıştır.
   * **Cüzdan başına limit**: cüzdanınız, kayan 24 saatte cüzdan başına izin verilen tutara ulaştı.
   * **Günlük dağıtım limiti**: faucet o günlük toplam tutarını tüm kullanıcılara birlikte dağıttı.
 
-  Dört durumda da hiçbir ödeme yapılmaz ve nonce'unuz kaydınızda kalır. Faucet ne kadar bekleneceğini söylerse script bunu yazar. Söylemezse script'in yazdığı saat (UTC) yalnızca script'in kendi alt sınırıdır, faucet'in verdiği bir söz değildir. Script'in tanımadığı bir neden, tahmin yürütülmeden faucet'in bildirdiği şekilde gösterilir.
+  Kesin ret durumunda faucet ödeme yapılmadığını bildirir ve nonce'unuz kaydınızda kalır. Faucet ne kadar bekleneceğini söylerse script bunu yazar. Söylemezse script'in yazdığı saat (UTC) yalnızca script'in kendi alt sınırıdır, faucet'in verdiği bir söz değildir. Script'in tanımadığı bir neden, tahmin yürütülmeden faucet'in bildirdiği şekilde gösterilir.
 * Faucet bir talebin başarısız olduğunu ve ödeme yapılmadığını söylerse script talebi reddedilmiş olarak işaretler ve durur. Eski nonce talep kaydınızda kalır, script kendi başına yeni talep başlatmaz. Yeni bir talep başlatmaya siz karar verirseniz `bash scripts/agent.sh claim new` komutunu çalıştırın.
 * Ctrl+C ile istediğiniz an güvenle durdurabilirsiniz. Talep kaydınız yerinde kalır ve bir sonraki `claim` komutu aynı nonce ile devam eder.
 
-Nonce kayıtları hiçbir zaman silinmez. Eski talepler aynı dosyanın içindeki bir geçmiş listesine taşınır. FLOP CLI, aynı nonce ile talebi tekrarlamanın önceki talebi okuduğunu belgeliyor. FLOP'un kendi dokümanı da 503 cevabının reddedilmiş ya da onaylanmamış bir talep olduğunu, yeni cüzdan açmak için sebep olmadığını söylüyor. Yine de `claim` komutunu elle sürekli tekrarlamayın. Yeniden denemeleri script zaten yapıyor.
+Güncel nonce talep kaydında kalır. En fazla 20 eski talep aynı dosyadaki geçmiş listesinde saklanır. FLOP CLI, aynı nonce ile talebi tekrarlamanın önceki talebi okuduğunu belgeliyor. FLOP'un kendi dokümanı da 503 cevabının reddedilmiş ya da onaylanmamış bir talep olduğunu, yeni cüzdan açmak için sebep olmadığını söylüyor. Yine de `claim` komutunu elle sürekli tekrarlamayın. Yeniden denemeleri script zaten yapıyor.
 
-5 denemeden sonra sonuç hala belirsizse script bunu söyler ve talep kaydınızı korur. Bakiyenize bakın, biraz bekleyin ve `claim` komutunu tekrar çalıştırın. Aynı nonce ile devam eder.
+5 denemeden sonra sonuç hâlâ belirsizse kayıt korunur; en az 30 dakika beklenir ve sonraki her çalıştırmada tek deneme yapılır. Bu FLOP kuralı değil, istemci tarafı tedbirdir. Bakiyenize bakın, biraz bekleyin ve `claim` komutunu tekrar çalıştırın. Aynı nonce ile devam eder.
 
 ```bash
 bash scripts/agent.sh balance
@@ -132,7 +136,15 @@ Finalized balance: 1 FLOP
 * Otomatik yeniden deneme döngüsü canlı ağda bir refill talebiyle doğrulandı: beş deneme, tek nonce, aralarında 120 saniye, tek parola ve tek YES. Bu döngüyle başarılı bir otomatik fonlama henüz canlı olarak doğrulanmadı.
 * İlk inference işlemim tamamlandıktan sonra da refill talebim (nonce 1796079799549) HTTP 503 döndürmeye devam etti, inference sonrasında bir şey değişmedi. Faucet 10 FLOP refill'i, bir dağıtım settle olan bir oturumda harcandıktan sonra mümkün olarak tarif ediyor. Refill'in gerçekte ne zaman açıldığını doğrulayamadım. İlk oturumunuzu aldığınız 1 FLOP ile planlayın, refill'i garanti değil bonus sayın.
 
-<!-- Eksik ekran görüntüleri, repoda henüz yok: images/09-faucet-reconciliation.png, images/09-faucet-funding.png -->
+
+
+Sonraki refill talebi HTTP 429, `RATE_LIMITED`, `ip_cooldown` döndürdü; bunun nedeni kanıtlanmadı. 429 otomatik denemeleri durdurur ve cüzdanın refill uygunluğunu göstermez. HTTP 503 belirsiz olabilir; bu durumda aynı nonce korunur. Resmi CLI, yapılandırılmış `FAUCET_REFUSED` ve `faucet_busy` yanıtını ödeme yapılmamış ret sayar. Nonce eşleşiyor ve önceki sonuç belirsiz değilse ret kaydedilir; gerekli bekleme ve eksiksiz zincir kontrolü sonrasında `claim new` daha yüksek nonce ile yeni talep açabilir. Önceki sonuç belirsizse veya nonce eşleşmezse eski nonce korunur.
+
+![Belirsiz faucet talebinin kontrolü](images/09-faucet-reconciliation.png)
+
+![Başarılı ilk 1 FLOP fonlaması](images/09-faucet-funding.png)
+
+![Eski otomatik retry davranışı, tarihsel çıktı](images/11-automatic-faucet-retry.png)
 
 Bir komut hata verse bile fon gelmiş olabilir, bu yüzden son söz her zaman `balance` komutunundur. Bakiyenizde dağıtımı görüyorsanız ama `claim` hala bitmemiş bir talep bildiriyorsa, yerel işareti `bash scripts/agent.sh funded` ile temizleyebilirsiniz. CONFIRMED yazmadan önce fonu bakiyenizde gördüğünüzden emin olun. Bu işlem faucet tarafında hiçbir şeyi değiştirmez, eski nonce geçmiş listesine taşınır.
 
@@ -148,7 +160,7 @@ Miner adresi, endpoint, model ya da tutar girmeniz gerekmiyor. Script sizin içi
 
 1. Ağın genesis hash değerini doğruladıktan sonra bakiyenizi blockchain üzerinden okur.
 2. Topluluk miner listelerini okur ve yalnızca kontrollerinden geçen miner'ları tutar. İki kaynak da bağımsız topluluk hizmetidir, FLOP'un resmi gateway hizmeti değildir. 3,5 FLOP altındaki cüzdanlar için önce [TensorMesh](https://flop.tensormesh.app) bakılır, çünkü bu miner'lar 0,9 FLOP escrow kabul ediyor. [Tayadesu listesi](https://github.com/Tayadesu/flop-testnet-miners) alternatif olarak kalır ve 3,5 FLOP ya da daha fazlası için ilk tercihtir. Bir TensorMesh kaydı, ancak hazırsa ve miner adresi, HTTPS endpoint, model, model hash, minimum escrow, tur sayısı ve ömür değerlerinin hepsi geçerliyse sayılır. Bir Tayadesu miner'ı, ancak statik listesi ile canlı listesi uyuşuyorsa sayılır.
-3. Her adayı blockchain üzerinde kontrol eder. Miner kayıtlı, aktif ve kalibre edilmiş olmalı. TensorMesh için model hash kayıtlı ve doğrulanmış olmalı, adı da eşleşmeli. Escrow, o miner için zincirin koyduğu minimum tutardan da küçük olmamalı. 1 Aralık 2026 tarihinde yaptığım salt okunur kontrolde listelenen 39 TensorMesh miner'ından 34'ü 0,9 FLOP escrow için bu kontrolü geçti. Kalan 5 miner'ın zincir minimumu yaklaşık 1,3 ile 1,5 FLOP arasındaydı, script bunları atlar. Liste zamanla değişir.
+3. Her adayı blockchain üzerinde kontrol eder. Miner kayıtlı, aktif ve kalibre edilmiş olmalı. Her iki kaynakta model tek bir kayıtlı ve doğrulanmış model hash değerine karşılık gelmeli, adı da eşleşmeli. Tayadesu modeli zincir kayıtlarından çözülür ve ödeme öncesi hash yeniden kontrol edilir. Escrow, o miner için zincirin koyduğu minimum tutardan da küçük olmamalı. 1 Aralık 2026 tarihinde yaptığım salt okunur kontrolde listelenen 39 TensorMesh miner'ından 34'ü 0,9 FLOP escrow için bu kontrolü geçti. Kalan 5 miner'ın zincir minimumu yaklaşık 1,3 ile 1,5 FLOP arasındaydı, script bunları atlar. Liste zamanla değişir.
 4. Bir servisin döndürdüğü hiçbir komutu çalıştırmaz. Doğrulanmış kayıttan yalnızca miner, endpoint ve model bilgisini alır, CLI komutunu kendisi kurar.
 5. Para harcamadan hemen önce her şeyi güncel veriyle tekrar kontrol eder. Bu arada değişen bir miner çalıştırmayı durdurur.
 6. Ne yapmayı planladığını size gösterir.
@@ -182,7 +194,7 @@ Oturum çalışırken script tahmin değil, blockchain'in gösterdiklerini yazar
 
 ![Kullandığım miner ve ödeme koşulları](images/03-miner-discovery.png)
 
-![Benim ilk inference işlemimin orijinal terminal çıktısı](images/04-verified-inference.png)
+![İlk inference işlemini gösteren yeniden oluşturulmuş terminal çıktısı](images/04-verified-inference.png)
 
 İlk oturumumda Qwen3 8B 64 token üretti, bir inference doğrulandı ve ödeme tamamlandı.
 
@@ -192,11 +204,17 @@ Oturum çalışırken script tahmin değil, blockchain'in gösterdiklerini yazar
 * TensorMesh `edge-18` miner'ında Qwen3 14B ile 0,9 FLOP'luk oturum çalıştı: 1 doğrulanmış tur, 64 completion token, cooperative settlement. Bunu bu rehberin `run` komutuyla değil, doğrudan resmi FLOP CLI ile çalıştırdım. Sonucu bu rehberin doğrulama koduyla (salt okunur) blockchain üzerinde kontrol ettim: kanal `0x71739c6bf3b2827fd4d8baf3a165426141a46448b8d2bdd0cdc909848aa52672`, settlement işlemi `0x7cd1919ded5224d1416970e918d48ed350fa7ac8692efbf2d4ac3c81c9c34e34`, blok 486645. 0,9 FLOP'luk ödemenin 0,765 FLOP'u miner'a, 0,126 FLOP'u validator ücretine, 0,009 FLOP'u audit için ayrılan paya gitti ve 0,9 Agent voucher mint edildi. `assets.Issued` ve `ledger.Issued` kayıtları aynı kazanımı anlatır, bu yüzden bir kez sayılır. Sonrasındaki kesinleşmiş bakiyem 0,066014988726923204 FLOP oldu.
 * Bu rehberin otomatik `run` akışı, TensorMesh seçimi dahil, henüz canlı olarak test edilmedi. Simüle edilmiş bir zincir ve sahte bir CLI ile test edildi.
 
+![Tayadesu starter kotası doldu](images/10-starter-quota-exhausted.png)
+
+![Resmi CLI ile TensorMesh inference](images/12-tensormesh-inference-success.png)
+
+![TensorMesh kanalı kapandı; bu tek başına voucher kanıtı değildir](images/13-tensormesh-channel-closed.png)
+
 ### Oturum başarısız olursa
 
 Bir işlem hata ile biterse script miner'ın tam mesajını kesmeden gösterir, sık görülen durumları sade bir dille açıklar (örneğin HTTP 402: miner hiçbir iş yapmadan reddetti, çünkü escrow minimumunun altındaydı ya da starter yerleri doluydu) ve sonra blockchain'i okur. Kanalın durumunu, escrow'un geri gelip gelmediğini ve cüzdanınızın ücret olarak ne kadar ödediğini yazar. Kendi başına hiçbir zaman yeni kanal açmaz. Yeniden denemek için `bash scripts/agent.sh run` komutunu tekrar çalıştırın. Sorunuzu, YES onayınızı ve parolanızı yeniden ister.
 
-İlk kanal hala açıkken ikinci bir oturum engellenir. Ne olduğunu salt okunur blockchain sorgularıyla kontrol edin. Bu komut hiçbir komutu beklemez ve hiçbir şeyi değiştirmez, bu yüzden başka bir terminalde oturum çalışırken de kullanabilirsiniz:
+İlk kanal hâlâ açıkken ikinci bir oturum engellenir. Kanal açma sonucu belirsizse ve taramada kanal bulunmazsa kayıt belirsiz kalır; sınırlı tarama geç gelen bir işlemin imkânsız olduğunu kanıtlamaz. Ne olduğunu salt okunur blockchain sorgularıyla kontrol edin. Bu komut hiçbir komutu beklemez ve hiçbir şeyi değiştirmez, bu yüzden başka bir terminalde oturum çalışırken de kullanabilirsiniz:
 
 ```bash
 bash scripts/agent.sh status

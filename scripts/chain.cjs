@@ -25,7 +25,10 @@ const EXAMPLE = {
 
 const log = (...a) => console.log(...a);
 const file = (n) => path.join(D, n);
-const readJson = (n) => { try { return JSON.parse(fs.readFileSync(file(n), 'utf8')); } catch { return null; } };
+const readJson = (n) => {
+  try { return JSON.parse(fs.readFileSync(file(n), 'utf8')); }
+  catch (e) { if (e.code === 'ENOENT') return null; throw Error('Cannot read the saved ' + n + ' record. Nothing new will be started.'); }
+};
 const writeJson = (n, v) => {
   const tmp = file(n + '.tmp');
   fs.writeFileSync(tmp, JSON.stringify(v, null, 2), { mode: 0o600 });
@@ -212,17 +215,15 @@ const CLAIM_MAX_AUTO_WAIT = 900000;
 const CLAIM_CLI_TIMEOUT = 150000;
 const FINALITY_WAIT = 180000;
 const FINALITY_POLL = 6000;
-const REFUSED_NOTHING_PAID = ['transfer_failed', 'transfer_preparation_failed', 'nonce_reused'];
+const REFUSED_NOTHING_PAID = ['transfer_failed', 'transfer_preparation_failed'];
 
 // What each faucet restriction means, so the wait is never shown without its reason.
 const LIMIT_WHY = {
   ip_cooldown: 'Reason: IP address cooldown. The faucet limits how often one network address can request funds. It is about the address your connection uses, not about your wallet. In shared cloud environments such as GitHub Codespaces many users can share one public address, so someone else\'s recent request can cause this. Your wallet and your claim record are not affected.',
-  wallet_cooldown: 'Reason: wallet cooldown. This wallet requested funds recently and the faucet makes each wallet wait between requests. It is tied to your wallet, not to your connection.',
   agent_daily_cap: 'Reason: per wallet limit. This wallet reached the amount the faucet allows per wallet in a rolling 24 hours. It is tied to your wallet, not to your connection.',
   daily_cap: 'Reason: daily distribution limit. The faucet has given out its total amount for the day to all users together. It does not depend on your wallet or your connection, and it opens again when the faucet\'s day allows.',
   rate_unknown: 'Reason: the faucet reported a rate limit. This guide does not know that restriction, so it cannot say whether it depends on your IP address, your wallet or the faucet total.',
 };
-const isWalletCooldown = (reason) => /^(agent_|wallet_)?cooldown$/.test(reason);
 
 const burstDone = (st) => st.burstDone === true || (Number(st.attempts) || 0) >= CLAIM_MAX_ATTEMPTS;
 
@@ -258,27 +259,27 @@ function explainWait(st, info, now) {
 }
 
 // Sorts a CLI result into success, a retryable uncertain result, or a stop.
-function classifyClaim(r) {
+function classifyClaim(r, now = Date.now()) {
   const ok = r.code === 0 ? parseCliJson(r.stdout) : null;
   if (ok && hex64(ok.tx_hash)) return { kind: 'success', ok };
   if (r.interrupted) return { kind: 'interrupted' };
   if (r.timedOut) return { kind: 'retry', text: 'The faucet did not answer in time.', details: 'timeout' };
   const e = parseCliJson(r.stderr, r.stdout) || {};
   const reason = e.reason || '', code = e.code || '';
-  const serverWait = Number.isFinite(e.retry_after_seconds) ? e.retry_after_seconds * 1000 : 0;
+  const serverWait = Math.max(Number.isFinite(e.retry_after_seconds) && e.retry_after_seconds >= 0 ? e.retry_after_seconds * 1000 : 0, ...[e.next_eligible_at, e.next_free_at].map((v) => typeof v === 'string' && Number.isFinite(Date.parse(v)) ? Math.max(0, Date.parse(v) - now) : 0));
   const details = clean([code, reason, e.status && 'HTTP ' + e.status].filter(Boolean).join(', '), 120);
   // HTTP 429 always stops the automatic attempts. `rate` tells the caller to apply the cooldown when the faucet gave no time.
   const rate = e.status === 429 || code === 'RATE_LIMITED';
   const stop = (keep, text, why, limit = null) => ({ kind: 'stop', keep, text, why, limit, rate, serverWait, details });
   const retryable = (text) => ({ kind: 'retry', text, serverWait, details });
   if (r.code === 0) return retryable('The faucet answer was incomplete, so the result is uncertain.');
-  if (REFUSED_NOTHING_PAID.includes(reason)) return stop('refuse', 'The faucet says this claim failed and nothing was paid.');
   if (reason === 'daily_cap') return stop('keep', 'The faucet shared daily limit is full right now. Nothing was paid.', LIMIT_WHY.daily_cap, 'daily_cap');
   if (reason === 'agent_daily_cap') return stop('keep', 'This wallet reached the per wallet limit of the faucet. Nothing was paid.', LIMIT_WHY.agent_daily_cap, 'agent_daily_cap');
   if (reason === 'ip_cooldown') return stop('keep', 'The faucet is not accepting requests from your IP address right now. Nothing was paid.', LIMIT_WHY.ip_cooldown, 'ip_cooldown');
-  if (isWalletCooldown(reason)) return stop('keep', 'This wallet has to wait before it can request again. Nothing was paid.', LIMIT_WHY.wallet_cooldown, 'wallet_cooldown');
   if (rate) return stop('keep', 'The faucet rate limit applies right now. Nothing was paid.', LIMIT_WHY.rate_unknown, 'rate_unknown');
-  if (reason === 'faucet_busy') return retryable('The faucet is busy (HTTP 503). It may still process this claim. The same claim is checked again.');
+  if (REFUSED_NOTHING_PAID.includes(reason) && code === 'FAUCET_REFUSED' && /^\d{1,19}$/.test(String(e.nonce || ''))) return { ...stop('refuse', 'The faucet says this claim failed and nothing was paid.'), refusalNonce: String(e.nonce) };
+  if (reason === 'faucet_busy' && code === 'FAUCET_REFUSED' && e.status >= 500 && /^\d{1,19}$/.test(String(e.nonce || ''))) return { ...stop('refuse', 'The CLI reports a definite unpaid faucet_busy refusal.'), refusalNonce: String(e.nonce) };
+  if (reason === 'faucet_busy') return retryable('The faucet answer is unclear. The same nonce will be reconciled.');
   if (code === 'FAUCET_NOT_OPEN') return stop('keep', 'The faucet is closed right now. Nothing was paid.');
   if (reason === 'signing_held') return stop('keep', 'The faucet paused its payments. Nothing was paid.');
   if (reason === 'grant_pending' || code === 'FAUCET_OUTCOME_UNKNOWN' || e.status >= 500 || e.status === 408) {
@@ -307,6 +308,7 @@ async function claimFlow(d) {
   const nums = [agent.grantFlop, agent.refillFlop].map((v) => { try { return parseFlop(v); } catch { return null; } }).filter((v) => v);
   const threshold = nums.length ? nums.reduce((a, b) => (a < b ? a : b)) : UNIT;
   const signer = limits.faucet?.signer ? normalize(limits.faucet.signer) : null;
+  if (!signer) { say('The faucet signer could not be verified. Nothing was sent.'); return outcome('stopped', 1); }
 
   const st = d.state;
   const wait0 = waitInfo(st);
@@ -322,7 +324,7 @@ async function claimFlow(d) {
   const interrupted = () => {
     // A single attempt that was stopped while it ran may still have reached the faucet, so the cooldown applies.
     const cool = single && sentRequest;
-    save({ status: d.state.status === 'included' ? 'included' : 'pending', notBefore: d.now() + (cool ? CLAIM_COOLDOWN : CLAIM_MIN_WAIT), waitKind: cool ? 'uncertain' : 'between', waitSource: 'guide' });
+    save({ status: d.state.status === 'included' ? 'included' : 'pending', notBefore: Math.max(Number(d.state.notBefore) || 0, d.now() + (cool ? CLAIM_COOLDOWN : CLAIM_MIN_WAIT)), waitKind: cool ? 'uncertain' : (d.state.waitKind || 'between'), waitSource: d.state.waitSource || 'guide' });
     say(`Stopped. Your claim record is saved (nonce ${nonce}). Run the same command later and it continues with this nonce.`);
     return outcome('interrupted', 130);
   };
@@ -332,11 +334,11 @@ async function claimFlow(d) {
   // already searched are remembered, so a check after a long wait only reads the new blocks.
   const tryProve = async () => {
     let fromBlock = d.state.baselineBlock;
-    if (fromBlock === undefined && d.state.startedAt && lastBal) fromBlock = Math.max(0, lastBal.block - Math.ceil((d.now() - Date.parse(d.state.startedAt)) / 1000) - 120);
-    if (Number.isFinite(d.state.proofScannedTo)) fromBlock = Math.max(fromBlock ?? 0, d.state.proofScannedTo + 1);
+    if (!Number.isSafeInteger(fromBlock) || fromBlock < 0) return { found: false, error: true, reason: 'No trustworthy starting block is known.' };
     try {
-      const p = await d.proveTransfer({ from: signer, minAmount: threshold, txHash: d.state.txHash, txBlock: d.state.txBlock, fromBlock });
-      if (!p.found && Number.isFinite(p.scannedTo) && p.scannedTo !== d.state.proofScannedTo) save({ proofScannedTo: p.scannedTo });
+      const proofKey = [signer, String(threshold), d.state.txHash || '', fromBlock].join('|');
+      const checkpoint = d.state.proofKey === proofKey ? d.state.proofCheckpoint : null;
+      const p = await d.proveTransfer({ from: signer, minAmount: threshold, txHash: d.state.txHash, txBlock: d.state.txBlock, fromBlock, checkpoint, onCheckpoint: (next) => save({ proofCheckpoint: next, proofKey }) });
       return p;
     } catch {
       return { found: false, error: true, reason: 'The chain could not be read for the proof.' };
@@ -372,7 +374,8 @@ async function claimFlow(d) {
   const checkBeforeAttempt = async () => {
     lastBal = (await d.getBalance().catch(() => null)) || lastBal;
     const p = await tryProve();
-    if (p.found) return p;
+    if (p.found || p.error) return p;
+    if (p.complete !== true) return { error: true, reason: p.reason || 'The transfer scan is incomplete.' };
     if (d.state.baseline !== undefined && seenBalance(lastBal, target())) {
       say('A higher balance alone is not accepted as proof, and no faucet transfer was found yet. The same claim (same nonce) is checked with the faucet instead.');
     }
@@ -383,14 +386,20 @@ async function claimFlow(d) {
     say(`Found an unfinished claim (nonce ${nonce}). The same nonce is used. A new nonce is never created for it.`);
     if (d.allowNew) say('The request for a new claim is ignored while this claim is unfinished.');
     lastBal = await d.getBalance().catch(() => null);
-    if (st.baseline === undefined && lastBal) save({ baseline: lastBal.latest.toString(), baselineBlock: lastBal.block, baselineNote: 'taken when this record was resumed' });
+    if (st.baseline === undefined && lastBal) save({ baseline: lastBal.latest.toString(), baselineNote: 'taken when this record was resumed; no historical scan start is known' });
     if (d.state.baseline === undefined) say('Note: no starting balance was saved for this claim, so only transfer records can confirm it.');
     // The time of the last attempt of an old record is its update time, so it is kept before anything else is saved.
     if (wait0.legacy) save({ lastAttemptAt: iso(wait0.lastAttempt) });
     const found = await checkBeforeAttempt();
+    if (found?.error) { say('The chain proof could not be checked. No faucet request was sent. Try again later.'); return outcome('stopped', 1); }
     if (found) return confirm(found);
     if (wait0.until > d.now()) return showWait(wait0);
   } else {
+    if (st.status === 'refused' && d.allowNew) {
+      const found = await checkBeforeAttempt();
+      if (found?.error) { say('The chain proof could not be completed. No new claim was sent.'); return outcome('stopped', 1); }
+      if (found) return confirm(found);
+    }
     if (st.status === 'refused' && !d.allowNew) {
       say(`The faucet refused the last claim (${clean(st.lastReason || 'no reason recorded', 120)}) and said nothing was paid.`);
       say(`Its nonce ${clean(st.nonce, 20)} stays in your claim record. This script never starts a new claim on its own after a refusal.`);
@@ -414,7 +423,8 @@ async function claimFlow(d) {
     return outcome('ready', 0);
   }
   if (!resuming) {
-    nonce = String(d.now());
+    nonce = String(st.status === 'refused' && /^\d{1,19}$/.test(String(st.nonce || '')) ? (BigInt(st.nonce) + 1n > BigInt(d.now()) ? BigInt(st.nonce) + 1n : BigInt(d.now())) : BigInt(d.now()));
+    if (nonce.length > 19) throw Error('No higher 19-digit nonce is available.');
     const history = [...(st.history || []), ...(st.nonce ? [{ nonce: st.nonce, status: st.status, txHash: st.txHash, startedAt: st.startedAt, archivedAt: iso(d.now()) }] : [])].slice(-20);
     d.state = { status: 'pending', nonce, baseline: lastBal.latest.toString(), baselineBlock: lastBal.block, attempts: 0, burstDone: false, notBefore: 0, startedAt: iso(d.now()), history };
     d.writeState(d.state);
@@ -429,20 +439,22 @@ async function claimFlow(d) {
       if (left > 0) await waitFor(left);
       if (d.signal?.aborted) return interrupted();
       const found = await checkBeforeAttempt();
+      if (found?.error) { say('The chain proof could not be checked. No faucet request was sent. Try again later.'); return outcome('stopped', 1); }
       if (found) return confirm(found);
     }
 
     const number = (Number(d.state.attempts) || 0) + 1;
-    save({ attempts: number, lastAttemptAt: iso(d.now()) });
+    save({ attempts: number, lastAttemptAt: iso(d.now()), notBefore: d.now() + (single || number >= CLAIM_MAX_ATTEMPTS ? CLAIM_COOLDOWN : CLAIM_MIN_WAIT), waitKind: single || number >= CLAIM_MAX_ATTEMPTS ? 'uncertain' : 'between', waitSource: 'guide' });
     say(single ? `One attempt (attempt ${number} for this claim) with nonce ${nonce}...` : `Attempt ${number} of ${CLAIM_MAX_ATTEMPTS} with nonce ${nonce}...`);
     sentRequest = true;
     const r = await d.runCli(['faucet', 'request', '--nonce', nonce, '--json']);
-    const c = classifyClaim(r);
+    const c = classifyClaim(r, d.now());
+    if (c.refusalNonce && (c.refusalNonce !== nonce || d.state.everUncertain || (resuming && st.everUncertain === undefined && (Number(st.attempts) || 0) > 0))) { c.kind = 'retry'; c.text = 'A previous or mismatched outcome is uncertain; the same nonce must be reconciled.'; }
 
     if (c.kind === 'success') {
       say(`The faucet answered: ${clean(c.ok.amount, 20)} FLOP, its own transfer status: ${clean(c.ok.transfer || 'unconfirmed', 20)}, tx ${c.ok.tx_hash}`);
       say('Checking the transfer on the blockchain...');
-      save({ status: 'included', txHash: c.ok.tx_hash, cliTransfer: clean(c.ok.transfer || 'unconfirmed', 20) });
+      save({ status: 'included', proofCheckpoint: null, txHash: c.ok.tx_hash, cliTransfer: clean(c.ok.transfer || 'unconfirmed', 20) });
       return confirm();
     }
     if (c.kind === 'interrupted' || d.signal?.aborted) return interrupted();
@@ -471,6 +483,7 @@ async function claimFlow(d) {
       return outcome('stopped', 1);
     }
 
+    save({ everUncertain: true });
     say(c.text);
     if (c.details) say('Details: ' + c.details);
     if (i === planned - 1) {
@@ -669,10 +682,8 @@ async function inspectSession(s, { write }) {
         log('No channel found yet, but a late transaction is still possible. Wait about two minutes and run: bash scripts/agent.sh status');
         return { cleared: false, reports: [] };
       }
-      if (write) writeJson('session.json', { ...s, status: 'closed', note: 'no channel was opened' });
-      log('No channel was opened by your wallet for this attempt. Nothing was spent on a session.');
-      log(write ? 'You can start again.' : 'The next run command will clear the old record and ask you again before spending anything.');
-      return { cleared: true, reports: [] };
+      log('No channel was found in the scanned blocks. This does not prove that no transaction can be included later. The session remains unresolved; do not start another payment.');
+      return { cleared: false, reports: [] };
     }
     const reports = [];
     for (const id of ids) {
@@ -820,7 +831,7 @@ async function evaluate(api, found, tx, wallet) {
     if (name === 'ledger.Issued' && normalize(d.beneficiary) === wallet && String(d.instrument).toLowerCase() === VOUCHER) { r.ledgerUnits += rawNum(d.units); r.ledgerEvents++; }
   }
   for (const d of settled) {
-    const c = CH.readChannel(await api.query.computeChannel.channels(d.channelId));
+    const c = CH.readChannel(await at.query.computeChannel.channels(d.channelId));
     if (c && normalize(c.agent) === wallet) {
       r.channel = { id: String(d.channelId).toLowerCase(), state: c.state, escrow: c.escrow, minerPaid: rawNum(d.minerPaid), cooperative: d.cooperative === true || d.cooperative === 'true' };
       r.validatorFee = fees.filter((x) => x.channelId === d.channelId).reduce((n, x) => n + rawNum(x.amount), 0n);
@@ -921,7 +932,7 @@ async function execute() {
   const addr = walletAddress();
   if (!p || p.wallet !== addr || Date.now() - p.createdAt > 15 * 60000) throw Error('The session proposal is missing or older than 15 minutes. Run: bash scripts/agent.sh run');
   if (!['tensormesh', 'tayadesu'].includes(p.source) || !MODEL_RE.test(p.model) || normalize(p.miner) !== p.miner || !endpointOk(p.endpoint)
-    || (p.source === 'tensormesh' && !hex64(p.modelHash))) throw Error('The session proposal failed validation.');
+    || !hex64(p.modelHash)) throw Error('The session proposal failed validation.');
   const escrow = parseFlop(p.escrow);
   if (escrow.toString() !== p.escrowRaw || escrow > M.ESCROW_CAP || escrow < M.STARTER) throw Error('The session proposal failed validation.');
   const prompt = checkPrompt(process.env.GUIDE_PROMPT);
@@ -950,7 +961,7 @@ async function execute() {
   const monitor = CH.startMonitor({ connect: () => hooks.connect(), addr, startBlock: start, log });
   let r;
   try {
-    r = await runCli(['session', 'run', '--via', 'force', '--miner', p.miner, '--endpoint', p.endpoint, '--model', p.model,
+    r = await runCli(['session', 'run', '--via', 'force', '--miner', p.miner, '--endpoint', p.endpoint, '--model', p.source === 'tayadesu' ? p.modelHash : p.model,
       '--max-flop', p.escrow, '--max-duration', String(MAX_DURATION), '--max-tokens', String(MAX_TOKENS), `--prompt=${prompt}`, '--json'], { signal: stop.signal });
   } finally {
     stop.release();
@@ -965,7 +976,7 @@ async function execute() {
     };
     writeJson('last-session.json', receipt);
     writeJson(`session-${Date.now()}.json`, receipt);
-    writeJson('session.json', { status: 'settled', startBlock: start, plan: summary, channel: receipt.channel, tx: receipt.settle_tx });
+    writeJson('session.json', { status: 'uncertain', startBlock: start, plan: summary, channel: receipt.channel, tx: receipt.settle_tx });
     log('\nModel reply:\n' + clean(ok.reply, 4000));
     log('\nChannel:', receipt.channel);
     log('Settlement transaction:', receipt.settle_tx);
@@ -977,6 +988,7 @@ async function execute() {
     });
     const v = await verifyTx({ tx: receipt.settle_tx, wallet: addr, from, waitMs: 240000 });
     if (!v.verified) process.exitCode = 3;
+    else writeJson('session.json', { status: 'settled', startBlock: start, plan: summary, channel: receipt.channel, tx: receipt.settle_tx });
     return;
   }
 

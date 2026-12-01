@@ -1,0 +1,13 @@
+{
+  "name": "flop-testnet-agent-guide-tools",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pinned tools for the FLOP Testnet Agent Guide",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@flop-labs/cli": "0.10.5",
+    "@polkadot/api": "17.0.2"
+  }
+}

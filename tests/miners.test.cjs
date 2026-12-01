@@ -21,6 +21,7 @@ function chainWith(miners = [ACCT.tmMiner, ACCT.tmMiner2, ACCT.tyMiner]) {
   const c = new FakeChain();
   for (const m of miners) c.addMiner(m);
   c.addModel(MODEL14, 'Qwen/Qwen3-14B');
+  c.addModel(hex('9'), 'Qwen/Qwen3-8B');
   return c;
 }
 const verifier = (chain) => (c, e) => M.verifyOnChain(chain.api(), c, e);
@@ -91,7 +92,7 @@ test('verifyOnChain reads the chain records through the API', async () => {
   assert.equal((await M.verifyOnChain(chain.api(), c, flop('0.9'))).ok, true);
   const missing = new FakeChain(); missing.addModel(MODEL14, 'Qwen/Qwen3-14B');
   assert.equal((await M.verifyOnChain(missing.api(), c, flop('0.9'))).ok, false);
-  const broken = chain.api(); broken.query.minerStaking.miners = async () => { throw Error('rpc down'); };
+  const broken = chain.api(); broken.at = async () => { throw Error('rpc down'); };
   assert.match((await M.verifyOnChain(broken, c, flop('0.9'))).reasons[0], /could not be read/);
 });
 
@@ -189,8 +190,29 @@ test('revalidate: passes for the same miner and refuses once it changes', async 
 
 test('revalidate for Tayadesu: a starter place that disappeared is refused', async () => {
   const chain = chainWith();
-  const plan = { source: 'tayadesu', kind: 'starter', model: 'qwen/qwen3-8b', miner: ACCT.tyMiner, endpoint: 'https://m2.138-201-203-184.sslip.io', escrow: '0.9' };
+  const plan = { source: 'tayadesu', kind: 'starter', model: 'qwen/qwen3-8b', modelHash: hex('9'), miner: ACCT.tyMiner, endpoint: 'https://m2.138-201-203-184.sslip.io', escrow: '0.9' };
   const base = { plan, getTensormesh: getTm([]), getTayadesu: getTy(), verify: verifier(chain) };
   assert.equal((await M.revalidate({ ...base, getHint: async () => ({ miner: ACCT.tyMiner, endpoint: plan.endpoint, model: plan.model }) })).ok, true);
   assert.match((await M.revalidate({ ...base, getHint: async () => null })).reason, /no longer offered/);
+});
+
+test('Tayadesu model must resolve uniquely to a verified on-chain hash', async () => {
+  const chain = chainWith(); const c = (await getTy()()).candidates[0];
+  assert.equal((await M.verifyOnChain(chain.api(), c, flop('3.5'))).modelHash, hex('9'));
+  chain.models.get(hex('9')).modelName = '0x' + Buffer.from('Qwen/Qwen3-8B').toString('hex');
+  assert.equal((await M.verifyOnChain(chain.api(), c, flop('3.5'))).ok, true);
+  chain.models.delete(hex('9'));
+  assert.equal((await M.verifyOnChain(chain.api(), c, flop('3.5'))).ok, false);
+  chain.addModel(hex('9'), 'Qwen/Qwen3-8B', 'Pending');
+  assert.equal((await M.verifyOnChain(chain.api(), c, flop('3.5'))).ok, false);
+  chain.addModel(hex('8'), 'Qwen/Qwen3-8B');
+  assert.equal((await M.verifyOnChain(chain.api(), c, flop('3.5'))).ok, false);
+});
+
+test('Tayadesu revalidation rejects a changed model hash', async () => {
+  const chain = chainWith();
+  const plan = { source: 'tayadesu', kind: 'regular', model: 'qwen/qwen3-8b', modelHash: hex('9'), miner: ACCT.tyMiner, endpoint: 'https://m2.138-201-203-184.sslip.io', escrow: '3.5' };
+  chain.models.delete(hex('9')); chain.addModel(hex('8'), 'Qwen/Qwen3-8B');
+  const result = await M.revalidate({ plan, getTayadesu: getTy(), getHint: async () => null, verify: verifier(chain) });
+  assert.match(result.reason, /model hash changed/);
 });

@@ -81,7 +81,7 @@ class FakeChain {
       genesisHash: { toHex: () => self.genesis },
       registry: { findMetaError: () => ({ section: 'computeChannel', name: 'NotYet' }) },
       rpc: { chain: {
-        getFinalizedHead: async () => 'hfin',
+        getFinalizedHead: async () => `h${self.fin}`,
         getHeader: async (h) => {
           if (h === undefined) return { number: num(self.head) };
           self.finReads++;
@@ -91,9 +91,9 @@ class FakeChain {
         getBlockHash: async (n) => `h${n}`,
         getBlock: async (h) => { const n = Number(String(h).slice(1)); return { block: { header: { hash: h }, extrinsics: self.block(n).extrinsics.map((x) => ({ hash: { toHex: () => x } })) } }; },
       } },
-      at: async (h) => ({ query: { system: {
+      at: async (h) => ({ query: { ...self.api().query, system: {
         events: async () => self.records(Number(String(h).slice(1))),
-        account: async (a) => ({ data: { free: { toString: () => String(h === 'hfin' ? acct(a).free : acct(a).latest) } } }),
+        account: async (a) => ({ data: { free: { toString: () => String(h === `h${self.fin}` ? acct(a).free : acct(a).latest) } } }),
       } } }),
       consts: { balances: { existentialDeposit: { toString: () => String(self.ed) } }, computeChannel: { unconsentedReservationTariff: { toString: () => String(self.tariff) } } },
       query: {
@@ -104,7 +104,7 @@ class FakeChain {
         },
         minerStaking: { miners: async (m) => (self.miners.has(m) ? opt({ toHuman: () => self.miners.get(m) }) : opt(null)) },
         hwCalibration: { benchmarkBurstCaps: async (m) => (self.caps.has(m) ? opt({ capGflopsPerSec: { toString: () => String(self.caps.get(m)) } }) : opt(null)) },
-        modelRegistry: { models: async (h) => (self.models.has(h) ? opt({ toHuman: () => self.models.get(h) }) : opt(null)) },
+        modelRegistry: { models: Object.assign(async (h) => (self.models.has(h) ? opt({ toHuman: () => self.models.get(h) }) : opt(null)), { entries: async () => [...self.models.entries()].map(([h, m]) => [h, opt({ toHuman: () => m })]) }) },
       },
       tx: { computeChannel: new Proxy({}, { get: (_, call) => (id) => ({
         paymentInfo: async () => ({ partialFee: { toString: () => String(flop('0.008')) } }),

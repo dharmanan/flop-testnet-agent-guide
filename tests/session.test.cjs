@@ -14,6 +14,9 @@ process.env.FLOP_PW = 'correct-horse-battery';
 installFakeCli(D);
 const c = require('../scripts/chain.cjs');
 const CH = require('../scripts/lib/channel.cjs');
+const realStartMonitor = CH.startMonitor;
+// Session integration uses a simulated monitor; monitor behavior is tested separately with a fake clock.
+CH.startMonitor = () => ({ stop: async () => ({ channelId: null }) });
 
 const URL_TM = 'https://flop.tensormesh.app/api/miners';
 const human = (n) => n.toLocaleString('en-US');
@@ -42,6 +45,7 @@ function reset({ balance = '1', tm = [tmEntry()], tayadesu = true } = {}) {
   chain.setBalance(ADDR, flop(balance));
   for (const m of [ACCT.tmMiner, ACCT.tmMiner2, ACCT.tyMiner]) chain.addMiner(m);
   chain.addModel(MODEL14, 'Qwen/Qwen3-14B');
+  chain.addModel(hex('9'), 'Qwen/Qwen3-8B');
   http = fakeHttp({
     [URL_TM]: () => tmBody(tm),
     'https://flop.tensormesh.app/api/pick': { miner: ACCT.tmMiner, endpoint: 'https://edge-18.f.tensormesh.app', model: 'qwen/qwen3-14b', command: 'touch /tmp/must-never-run', docker_command: 'x' },
@@ -214,7 +218,7 @@ test('execute failure: a channel that is still open blocks the next session and 
   assert.equal(exists('plan.json'), false); assert.match(again, /Do not start another session/);
 });
 
-test('execute failure with an unknown outcome and no channel on chain: nothing opened once enough blocks passed', async () => {
+test('execute failure with an unknown outcome remains blocked even when no channel is found', async () => {
   reset();
   chain.jumpAfterReads(2, 5000);
   await startSession();
@@ -224,9 +228,9 @@ test('execute failure with an unknown outcome and no channel on chain: nothing o
   assert.equal(state('session.json').status, 'uncertain'); assert.equal(cliCalls().length, 1);
   chain.jump = null; chain.fin = 6000;
   const second = await capture(() => c.statusCommand());
-  assert.match(second, /No channel was opened by your wallet/); assert.equal(state('session.json').status, 'uncertain', 'status stays read only');
+  assert.match(second, /does not prove/); assert.equal(state('session.json').status, 'uncertain', 'status stays read only');
   const third = await capture(() => c.plan());
-  assert.match(third, /No channel was opened by your wallet/); assert.equal(state('session.json').status, 'closed'); assert.ok(exists('plan.json'));
+  assert.match(third, /does not prove/); assert.equal(state('session.json').status, 'uncertain'); assert.equal(exists('plan.json'), false);
 });
 
 test('execute refuses to spend when the miner changed after the plan was made', async () => {
@@ -312,7 +316,7 @@ test('status stays available while another command holds the operation lock, whi
   const { spawnSync, spawn } = require('child_process');
   const root = path.join(__dirname, '..', 'scripts', 'agent.sh');
   reset();
-  const holder = spawn('bash', ['-c', `exec 9>"${D}/operation.lock"; flock -n 9; sleep 20`]);
+  const holder = spawn('bash', ['-c', `exec 9>"${D}/operation.lock"; flock -n 9; read -r`]);
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline) { const t = spawnSync('bash', ['-c', `exec 8>>"${D}/operation.lock"; flock -n 8`]); if (t.status !== 0) break; }
   const env = { ...process.env, FLOP_GUIDE_DIR: D, HOME: D };
@@ -510,7 +514,7 @@ test('monitor reports real chain stages and survives read errors', async () => {
   chain.setChannel(CH_ID, channelJson({ openedAt: 992, state: { pendingAck: { ackDeadline: 1592 } } }));
   const api = chain.api(); let boom = 1; const real = api.query.computeChannel.channels;
   api.query.computeChannel.channels = async (id) => { if (boom-- > 0) throw Error('rpc hiccup'); return real(id); };
-  const m = CH.startMonitor({ connect: async () => api, addr: ADDR, startBlock: 990, log: (l) => lines.push(l), sleep: sl, now: () => t, intervalMs: 1000, quietMs: 5000 });
+  const m = realStartMonitor({ connect: async () => api, addr: ADDR, startBlock: 990, log: (l) => lines.push(l), sleep: sl, now: () => t, intervalMs: 1000, quietMs: 5000 });
   for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
   chain.setChannel(CH_ID, channelJson({ openedAt: 992, state: { open: null } }));
   chain.event(1002, 'computeChannel', 'Settled', { channelId: CH_ID, minerPaid: human(flop('0.765')), cooperative: true }, 0);
@@ -529,7 +533,7 @@ test('monitor reports real chain stages and survives read errors', async () => {
 
 test('monitor that cannot connect says so and ends', async () => {
   const lines = [];
-  const m = CH.startMonitor({ connect: async () => { throw Error('down'); }, addr: ADDR, startBlock: 1, log: (l) => lines.push(l) });
+  const m = realStartMonitor({ connect: async () => { throw Error('down'); }, addr: ADDR, startBlock: 1, log: (l) => lines.push(l) });
   await m.stop();
   assert.match(lines.join('\n'), /live status is not available/);
 });
@@ -541,4 +545,24 @@ test('explainSessionError covers refusals, busy miners, ack timeouts and unknown
   assert.match(CH.explainSessionError('open submission outcome unknown; reconcile')[0], /cannot tell/);
   assert.match(CH.explainSessionError('Unsupported runtime spec version 1014042')[0], /too old/);
   assert.match(CH.explainSessionError('something odd')[0], /reported the error shown above/);
+});
+
+test('recovery refuses missing or invalid runtime deadlines', () => {
+  assert.equal(CH.describeNeed({ state: 'PendingAck', ackDeadline: null }, 999).action, 'none');
+  assert.equal(CH.describeNeed({ state: 'Settling', challengeEnd: null }, 999).action, 'none');
+  assert.equal(CH.describeNeed({ state: 'Open', openedAt: 1, maxDuration: 0 }, 999).action, 'none');
+});
+
+test('a damaged session record blocks a new payment proposal', async () => {
+  reset(); fs.writeFileSync(path.join(D, 'session.json'), '{broken');
+  await assert.rejects(c.plan(), /Cannot read the saved session.json record/);
+  assert.equal(exists('plan.json'), false); assert.equal(cliCalls().length, 0);
+});
+
+test('an unfinalized closed channel cannot unblock another payment', async () => {
+  reset(); chain.fin = 1000;
+  chain.setChannel(CH_ID, channelJson({ openedAt: 992, state: { open: null } }));
+  const api = chain.api(); api.query.computeChannel.channels = async () => ({ isSome: true, unwrap: () => ({ toJSON: () => channelJson({ openedAt: 992, state: { closed: null } }) }) });
+  const report = await CH.channelReport(api, CH_ID, ADDR, { from: 1000 });
+  assert.equal(report.state, 'Open');
 });
