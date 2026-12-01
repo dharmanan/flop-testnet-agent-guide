@@ -237,11 +237,14 @@ test('claim new is ignored while a claim is unfinished: the nonce never changes'
   assert.ok(h.logs.some((l) => /ignored/.test(l)));
 });
 
-test('faucet busy (HTTP 503) stops and preserves the nonce', async () => {
+test('definite busy refusals retry with higher nonces until success', async () => {
   const busy = (h) => cliErr({ code: 'FAUCET_REFUSED', reason: 'faucet_busy', status: 503, nonce: h.state.nonce });
   const h = harness({ cli: [busy, busy, cliOk()] });
   const r = await claimFlow(h.deps);
-  assert.equal(r.outcome, 'stopped'); assert.equal(h.cliCalls.length, 1); assert.equal(nonces(h).length, 1);
+  assert.equal(r.outcome, 'finalized');
+  assert.equal(h.cliCalls.length, 3);
+  assert.equal(nonces(h).length, 3);
+  assert.ok(gaps(h).every(g => g >= 120000));
 });
 
 for (const [name, res] of [
@@ -669,7 +672,7 @@ test('an incomplete transfer scan prevents any retry', async () => {
 });
 
 test('only a structured matching busy refusal can permit a later fresh claim', async () => {
-  const busy = (h) => cliErr({ code: 'FAUCET_REFUSED', reason: 'faucet_busy', status: 503, nonce: h.state.nonce, retry_after_seconds: 300 });
+  const busy = (h) => cliErr({ code: 'FAUCET_REFUSED', reason: 'faucet_busy', status: 503, nonce: h.state.nonce, retry_after_seconds: 1800 });
   const h = harness({ cli: [busy] }); await claimFlow(h.deps);
   assert.equal(h.state.status, 'refused');
   const early = harness({ state: h.state, start: h.t + 1000, allowNew: true });
@@ -749,4 +752,59 @@ test('interrupting claim new preserves the previous refusal', async () => {
   assert.deepEqual(h.state, st);
   assert.match(h.logs.join('\n'), /nonce 123/);
   assert.doesNotMatch(h.logs.join('\n'), /nonce null/);
+});
+
+test('definite busy refusal permits a fresh claim without historical scan', async () => {
+  const st = {
+    status: 'refused',
+    nonce: '123',
+    attempts: 1,
+    baseline: '0',
+    baselineBlock: 1,
+    notBefore: 0,
+    waitKind: 'refused',
+    lastReason: 'FAUCET_REFUSED, faucet_busy, HTTP 503',
+    burstDone: true
+  };
+
+  const h = harness({
+    state: st,
+    allowNew: true,
+    prove: () => {
+      throw Error('Historical scan must not run');
+    }
+  });
+
+  h.deps.precheck = true;
+  const result = await claimFlow(h.deps);
+
+  assert.equal(result.outcome, 'ready');
+  assert.equal(h.proveCalls.length, 0);
+  assert.equal(h.cliCalls.length, 0);
+  assert.deepEqual(h.state, st);
+});
+
+test('five definite busy refusals use increasing nonces without historical scans', async () => {
+  const busy = (h) => cliErr({
+    code: 'FAUCET_REFUSED',
+    reason: 'faucet_busy',
+    status: 503,
+    nonce: h.state.nonce,
+    retry_after_seconds: 1
+  });
+
+  const h = harness({
+    cli: Array(5).fill(busy)
+  });
+
+  await claimFlow(h.deps);
+
+  assert.equal(h.cliCalls.length, 5);
+  assert.equal(nonces(h).length, 5);
+  assert.equal(h.proveCalls.length, 0);
+  assert.ok(gaps(h).every(g => g >= 120000));
+  assert.equal(h.state.status, 'refused');
+
+  const ns = nonces(h).map(BigInt);
+  assert.ok(ns.every((n, i) => i === 0 || n > ns[i - 1]));
 });

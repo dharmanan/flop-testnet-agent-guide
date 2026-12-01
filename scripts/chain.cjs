@@ -311,6 +311,9 @@ async function claimFlow(d) {
   const save = (patch) => { d.state = { ...d.state, ...patch, updatedAt: iso(d.now()) }; d.writeState(d.state); };
   d.state = d.readState() || {};
 
+  say(d.precheck
+    ? 'Checking faucet availability...'
+    : 'Confirming faucet availability...');
   let limits;
   try { limits = await d.fetchLimits(); } catch { say('The faucet did not answer. Nothing was sent. Try again in a few minutes.'); return outcome('stopped', 1); }
   if (limits?.claimService?.genesisHash !== GENESIS) { say('The faucet reports a different network. Stopping. Nothing was sent.'); return outcome('stopped', 1); }
@@ -417,7 +420,19 @@ async function claimFlow(d) {
     if (found) return confirm(found);
     if (wait0.until > d.now()) return showWait(wait0);
   } else {
-    if (st.status === 'refused' && d.allowNew) {
+    const definiteBusyRefusal =
+      st.status === 'refused' &&
+      st.lastReason === 'FAUCET_REFUSED, faucet_busy, HTTP 503' &&
+      st.waitKind === 'refused' &&
+      st.everUncertain !== true &&
+      !st.txHash &&
+      /^\d{1,19}$/.test(String(st.nonce || ''));
+
+    if (st.status === 'refused' && d.allowNew && definiteBusyRefusal) {
+      if (d.precheck) say('Previous request was not funded. A fresh request is allowed after the recorded wait.');
+    }
+
+    if (st.status === 'refused' && d.allowNew && !definiteBusyRefusal) {
       const found = await checkBeforeAttempt();
       if (found?.interrupted || d.signal?.aborted) return interrupted();
       if (found?.error) { say('The chain proof could not be completed. No new claim was sent.'); return outcome('stopped', 1); }
@@ -434,7 +449,14 @@ async function claimFlow(d) {
       say(`The faucet is not open right now (status: ${clean(limits.faucet?.status, 40)}). Nothing was sent. Try again later.`);
       return outcome('stopped', 1);
     }
-    try { lastBal = await d.getBalance(); } catch { say('Could not read your balance from the blockchain. Nothing was sent. Try again in a minute.'); return outcome('stopped', 1); }
+    if (!d.precheck) {
+      say('Connecting to FLOP Testnet and checking wallet balance...');
+    }
+    try { if (!d.precheck) lastBal = await d.getBalance(); } catch { say('Could not read your balance from the blockchain. Nothing was sent. Try again in a minute.'); return outcome('stopped', 1); }
+  }
+
+  if (!d.precheck && !resuming && lastBal) {
+    say(`Wallet balance: ${fmt(lastBal.latest)} FLOP`);
   }
 
   single = resuming && (burstDone(d.state) || d.state.status === 'included');
@@ -442,7 +464,7 @@ async function claimFlow(d) {
   if (d.precheck) {
     say(single
       ? 'This claim already used its first attempts. This run sends one faucet attempt.'
-      : `This run sends up to ${planned} faucet attempts with the same nonce, at least 2 minutes apart. If the result is still unclear, every later run sends one attempt, at least 30 minutes apart (a precaution of this guide, not a FLOP rule).`);
+      : `This run sends up to ${planned} faucet attempts, at least 2 minutes apart. A definite unpaid busy refusal uses a higher nonce; an uncertain result keeps the same nonce. If the result is still unclear, every later run sends one attempt, at least 30 minutes apart (a precaution of this guide, not a FLOP rule).`);
     return outcome('ready', 0);
   }
   if (!resuming) {
@@ -461,10 +483,25 @@ async function claimFlow(d) {
       const left = (d.state.notBefore || 0) - d.now();
       if (left > 0) await waitFor(left);
       if (d.signal?.aborted) return interrupted();
-      const found = await checkBeforeAttempt();
-      if (found?.interrupted || d.signal?.aborted) return interrupted();
-      if (found?.error) { say('The chain proof could not be checked. No faucet request was sent. Try again later.'); return outcome('stopped', 1); }
-      if (found) return confirm(found);
+      if (d.state.status === 'refused' &&
+          d.state.lastReason === 'FAUCET_REFUSED, faucet_busy, HTTP 503' &&
+          !d.state.everUncertain && !d.state.txHash) {
+        const previousNonce = nonce;
+        const next = BigInt(previousNonce) + 1n;
+        nonce = String(next > BigInt(d.now()) ? next : BigInt(d.now()));
+        const history = [...(d.state.history || []), {
+          nonce: previousNonce,
+          status: 'refused',
+          archivedAt: iso(d.now())
+        }].slice(-20);
+        save({ status: 'pending', nonce, history,
+          proofCheckpoint: null, proofKey: null });
+      } else {
+        const found = await checkBeforeAttempt();
+        if (found?.interrupted || d.signal?.aborted) return interrupted();
+        if (found?.error) { say('The chain proof could not be checked. No faucet request was sent. Try again later.'); return outcome('stopped', 1); }
+        if (found) return confirm(found);
+      }
     }
 
     const number = (Number(d.state.attempts) || 0) + 1;
@@ -501,6 +538,15 @@ async function claimFlow(d) {
         say(c.serverWait
           ? `The faucet asks you to wait ${Math.ceil(c.serverWait / 60000)} minutes.`
           : 'The faucet did not say how long to wait, so the time below is only this guide\'s own minimum, not a time promised by the faucet.');
+      }
+      if (c.keep === 'refuse' &&
+          c.details === 'FAUCET_REFUSED, faucet_busy, HTTP 503' &&
+          c.refusalNonce === nonce &&
+          !d.state.everUncertain &&
+          i < planned - 1 &&
+          waitMs <= CLAIM_MAX_AUTO_WAIT) {
+        say('Faucet queue full. Nothing was paid. The next attempt will use a higher nonce.');
+        continue;
       }
       say(c.keep === 'refuse'
         ? `Stopped. The nonce stays in your record. A fresh claim needs your explicit request after ${utc(until)}: bash scripts/agent.sh claim new`
@@ -541,8 +587,10 @@ const sleepWithDots = (ms, signal) => new Promise((resolve) => {
   const tick = () => {
     const rest = end - Date.now();
     if (rest <= 0) return finish();
-    if (ms > 30000) process.stdout.write('.');
-    timer = setTimeout(tick, Math.min(30000, rest));
+    if (ms > 30000) {
+      process.stdout.write(`Retry wait: ${Math.ceil(rest / 1000)} seconds remaining.\n`);
+    }
+    timer = setTimeout(tick, Math.min(15000, rest));
   };
   if (signal) { if (signal.aborted) return finish(); signal.addEventListener('abort', finish, { once: true }); }
   tick();
@@ -581,6 +629,7 @@ async function claim(args = []) {
   const stop = interruptible();
   let result;
   try {
+    log('Unlocking wallet...');
     await unlock(process.env.FLOP_PW);
     result = await claimFlow({ ...claimDeps(addr, stop, args), runCli: (a) => runCli(a, { timeoutMs: CLAIM_CLI_TIMEOUT, signal: stop.signal }) });
   } finally {
