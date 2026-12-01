@@ -1,0 +1,1033 @@
+'use strict';
+// Helper for scripts/agent.sh. Reads and verifies chain data, builds the FLOP CLI call from validated
+// values only, and never prints a password, seed or private key.
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+const { randomBytes } = require('crypto');
+
+const { GENESIS, RPC, FAUCET, TENSORMESH_URL, TENSORMESH_PICK_URL, MINERS_URL, LIVE_URL, PICK_URL, VOUCHER, FIRST_VOUCHER_BLOCK,
+  MAX_TOKENS, MAX_DURATION, MODEL_RE, UNIT, parseFlop, fmt, rawNum, hex64, sleep, clean, utc, retry, lib, normalize } = require('./lib/common.cjs');
+const M = require('./lib/miners.cjs');
+const CH = require('./lib/channel.cjs');
+const { proveTransfer } = require('./lib/transfer.cjs');
+
+const D = process.env.GUIDE_DIR;
+if (!D) { console.error('GUIDE_DIR is not set. Run this through scripts/agent.sh.'); process.exit(1); }
+const WALLET = path.join(D, 'wallet.json');
+const CLI = path.join(D, 'tools', 'node_modules', '.bin', 'flop');
+
+const EXAMPLE = {
+  block: 475035,
+  tx: '0xe198352189e61a8eb52a068eaeee1b09c81b1daf59626d75500dba2e8f2d34d6',
+  wallet: '5DfEqDAmBjasq7tAHGzv4L5wRfZ2EE4uHe3SGxKnWvcXKQep',
+};
+
+const log = (...a) => console.log(...a);
+const file = (n) => path.join(D, n);
+const readJson = (n) => { try { return JSON.parse(fs.readFileSync(file(n), 'utf8')); } catch { return null; } };
+const writeJson = (n, v) => {
+  const tmp = file(n + '.tmp');
+  fs.writeFileSync(tmp, JSON.stringify(v, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, file(n));
+};
+const removeFile = (n) => fs.rmSync(file(n), { force: true });
+const walletAddress = () => {
+  let json;
+  try { json = JSON.parse(fs.readFileSync(WALLET, 'utf8')); } catch { throw Error('No wallet found. Run: bash scripts/agent.sh wallet'); }
+  const a = normalize(json.address);
+  if (!a) throw Error('The wallet file has no valid address.');
+  return a;
+};
+
+// Network access goes through these two hooks so the tests can replace it.
+async function realFetchJson(url, label) {
+  let res;
+  try {
+    res = await fetch(url, { signal: AbortSignal.timeout(20000), redirect: 'error', headers: { accept: 'application/json' } });
+  } catch (e) {
+    throw Error(`${label} is not reachable right now (${clean(e.cause?.code || e.message, 80)}).`);
+  }
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* not JSON */ }
+  return { status: res.status, ok: res.ok, json, text };
+}
+
+async function realConnect() {
+  const { ApiPromise, WsProvider } = lib();
+  const provider = new WsProvider(RPC, 2500);
+  let api;
+  try {
+    api = await Promise.race([
+      ApiPromise.create({ provider, noInitWarn: true }),
+      sleep(30000).then(() => { throw Error('timeout'); }),
+    ]);
+  } catch {
+    try { await provider.disconnect(); } catch { /* ignore */ }
+    throw Error('Cannot reach the FLOP Testnet RPC right now. Try again in a minute.');
+  }
+  if (api.genesisHash.toHex() !== GENESIS) {
+    await api.disconnect();
+    throw Error('Unexpected network genesis hash. Stopping before any chain action.');
+  }
+  return api;
+}
+
+const hooks = { fetchJson: realFetchJson, connect: realConnect };
+const fetchJson = (u, l) => hooks.fetchJson(u, l);
+
+async function withApi(fn) {
+  const api = await hooks.connect();
+  try { return await fn(api); } finally { await api.disconnect(); }
+}
+async function balances(api, addr) {
+  const hash = await retry(() => api.rpc.chain.getFinalizedHead());
+  const number = (await retry(() => api.rpc.chain.getHeader(hash))).number.toNumber();
+  const at = await retry(() => api.at(hash));
+  const f = (await at.query.system.account(addr)).data;
+  const l = (await api.query.system.account(addr)).data;
+  return { finalized: BigInt(f.free.toString()), latest: BigInt(l.free.toString()), block: number };
+}
+
+// Decrypts the keystore in memory to check the password. Returns the pair for the one command that signs itself.
+async function unlock(password) {
+  if (!password) throw Error('Password required.');
+  const { Keyring } = require('@polkadot/api');
+  const { cryptoWaitReady } = lib();
+  await cryptoWaitReady();
+  try {
+    const json = JSON.parse(fs.readFileSync(WALLET, 'utf8'));
+    const ring = new Keyring({ type: json.encoding?.content?.[1] ?? 'sr25519', ss58Format: 42 });
+    const pair = ring.addFromJson(json);
+    pair.decodePkcs8(password);
+    return pair;
+  } catch {
+    throw Error('Wrong wallet password. Nothing was sent.');
+  }
+}
+
+function runCli(args, { timeoutMs = 0, signal } = {}) {
+  return new Promise((resolve) => {
+    // The password reaches the CLI only through the environment, never through its arguments.
+    const child = spawn(CLI, ['--network', 'testnet', '--keystore', WALLET, '--password-env', 'FLOP_PW', ...args], {
+      env: process.env, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '', finished = false, timedOut = false, interrupted = false;
+    child.stdout.on('data', (c) => { stdout += c; });
+    child.stderr.on('data', (c) => { stderr += c; });
+    const limit = timeoutMs ? setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs) : null;
+    const onAbort = () => { interrupted = true; child.kill('SIGINT'); };
+    if (signal) { if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true }); }
+    const done = (code, extra = '') => {
+      if (finished) return;
+      finished = true;
+      if (limit) clearTimeout(limit);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve({ code, stdout, stderr: stderr + extra, timedOut, interrupted });
+    };
+    child.on('error', (e) => done(1, e.message));
+    child.on('close', (code) => done(code));
+  });
+}
+function parseCliJson(...texts) {
+  for (const t of texts) {
+    const s = String(t || '').trim();
+    if (!s) continue;
+    try { return JSON.parse(s); } catch { /* try block extraction */ }
+    const a = s.indexOf('{'), b = s.lastIndexOf('}');
+    if (a >= 0 && b > a) { try { return JSON.parse(s.slice(a, b + 1)); } catch { /* next */ } }
+  }
+  return null;
+}
+
+// Stops cleanly on Ctrl+C: the abort signal reaches the running CLI child, then the caller saves its state.
+function interruptible() {
+  const ac = new AbortController();
+  const onSignal = () => { if (!ac.signal.aborted) log('\nStopping safely. Please wait a moment...'); ac.abort(); };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+  return { signal: ac.signal, release: () => { process.off('SIGINT', onSignal); process.off('SIGTERM', onSignal); } };
+}
+
+// Wallet
+
+async function createWallet() {
+  const { Keyring } = require('@polkadot/api');
+  const { cryptoWaitReady } = lib();
+  await cryptoWaitReady();
+  const pw = process.env.FLOP_PW;
+  if (!pw || pw.length < 8) throw Error('Password must have at least 8 characters.');
+  // sr25519 is the signature type Testnet extrinsics use in practice (see flop-labs/network#1840).
+  const ring = new Keyring({ type: 'sr25519', ss58Format: 42 });
+  const seed = randomBytes(32);
+  const pair = ring.addFromSeed(seed);
+  seed.fill(0);
+  const json = pair.toJson(pw);
+  const check = new Keyring({ type: 'sr25519', ss58Format: 42 }).addFromJson(json);
+  check.decodePkcs8(pw);
+  if (check.address !== pair.address) throw Error('Wallet verification failed. Nothing was saved.');
+  fs.writeFileSync(WALLET, JSON.stringify(json, null, 2), { mode: 0o600, flag: 'wx' });
+  log('Wallet created.');
+  log('Address:', pair.address);
+  log('File:   ', WALLET);
+  log('The file is encrypted with your password. Back it up now (see the README).');
+}
+
+async function showBalance() {
+  const addr = walletAddress();
+  const b = await withApi((api) => balances(api, addr));
+  log('Wallet:', addr);
+  log('Finalized balance:', fmt(b.finalized), 'FLOP');
+  if (b.latest !== b.finalized) log('Latest balance (not final yet):', fmt(b.latest), 'FLOP');
+}
+
+// Faucet
+
+async function showLimits() {
+  const r = await fetchJson(FAUCET + '/limits', 'The faucet');
+  if (!r.ok || !r.json) throw Error('The faucet did not return its conditions. Try again later.');
+  const f = r.json.faucet || {}, a = f.agent || {};
+  if (r.json.claimService?.genesisHash !== GENESIS) log('WARNING: the faucet reports a different network genesis hash.');
+  log('Faucet status:', clean(f.status, 40));
+  log('First grant for a new Agent wallet:', clean(a.grantFlop, 20), 'FLOP');
+  log('Refill amount:', clean(a.refillFlop, 20), 'FLOP');
+  log('Per wallet limit reported by the faucet:', clean(a.rolling24HourCapFlop, 20), 'FLOP in a rolling 24 hours');
+  log('Cooldown reported by the faucet:', clean(a.cooldownSeconds, 20), 'seconds');
+  log('\nA claim can also wait for other reasons: an IP address cooldown (shared networks such as Codespaces can trigger it), a wallet cooldown, or the faucet daily total. The claim command names the reason.');
+  if (a.rewardGuidance) log('\nFaucet note:', clean(a.rewardGuidance, 600));
+  log('\nNot verified by this guide: when refill eligibility starts and how the faucet counts the cooldown. The claim command shows the real answer.');
+  log('Read from the faucet at', clean(r.json.asOf, 40), '(times from the faucet are UTC)');
+}
+
+// Claim flow. A new claim gets at most CLAIM_MAX_ATTEMPTS requests in total, 2 minutes apart, all with the same nonce,
+// and only while the result stays uncertain. After that each run sends one request, and only after the 30 minute
+// cooldown that this guide chose (it is not a FLOP rule). A new nonce is never created for an unfinished claim, and a
+// nonce record is never deleted: older records move to a history list inside the same file.
+
+const CLAIM_MAX_ATTEMPTS = 5;
+const CLAIM_MIN_WAIT = 120000;
+const CLAIM_COOLDOWN = 1800000;
+const CLAIM_MAX_AUTO_WAIT = 900000;
+const CLAIM_CLI_TIMEOUT = 150000;
+const FINALITY_WAIT = 180000;
+const FINALITY_POLL = 6000;
+const REFUSED_NOTHING_PAID = ['transfer_failed', 'transfer_preparation_failed', 'nonce_reused'];
+
+// What each faucet restriction means, so the wait is never shown without its reason.
+const LIMIT_WHY = {
+  ip_cooldown: 'Reason: IP address cooldown. The faucet limits how often one network address can request funds. It is about the address your connection uses, not about your wallet. In shared cloud environments such as GitHub Codespaces many users can share one public address, so someone else\'s recent request can cause this. Your wallet and your claim record are not affected.',
+  wallet_cooldown: 'Reason: wallet cooldown. This wallet requested funds recently and the faucet makes each wallet wait between requests. It is tied to your wallet, not to your connection.',
+  agent_daily_cap: 'Reason: per wallet limit. This wallet reached the amount the faucet allows per wallet in a rolling 24 hours. It is tied to your wallet, not to your connection.',
+  daily_cap: 'Reason: daily distribution limit. The faucet has given out its total amount for the day to all users together. It does not depend on your wallet or your connection, and it opens again when the faucet\'s day allows.',
+  rate_unknown: 'Reason: the faucet reported a rate limit. This guide does not know that restriction, so it cannot say whether it depends on your IP address, your wallet or the faucet total.',
+};
+const isWalletCooldown = (reason) => /^(agent_|wallet_)?cooldown$/.test(reason);
+
+const burstDone = (st) => st.burstDone === true || (Number(st.attempts) || 0) >= CLAIM_MAX_ATTEMPTS;
+
+// The earliest time the next faucet request for this record is allowed. A record from an older version has no wait
+// kind: when it already used its attempts, the 30 minute cooldown counts from its last attempt.
+function waitInfo(st) {
+  let until = Number(st.notBefore) || 0, kind = st.waitKind || 'stored', source = st.waitSource || null, legacy = false, lastAttempt = 0;
+  if (st.status === 'pending' && !st.waitKind && (Number(st.attempts) || 0) >= CLAIM_MAX_ATTEMPTS) {
+    const last = Date.parse(st.lastAttemptAt || st.updatedAt || '');
+    if (Number.isFinite(last) && last + CLAIM_COOLDOWN > until) { until = last + CLAIM_COOLDOWN; kind = 'uncertain'; source = 'guide'; legacy = !st.lastAttemptAt; lastAttempt = last; }
+  }
+  return { until, kind, source, limit: st.limit || null, legacy, lastAttempt };
+}
+
+const duration = (ms) => { const t = Math.ceil(Math.max(0, ms) / 1000); return `${Math.floor(t / 60)} minutes ${t % 60} seconds`; };
+
+// Why a claim has to wait and for how long, in plain words. Used for an early run and for a stop.
+function explainWait(st, info, now) {
+  const lines = ['Nothing was sent. This claim has to wait before the next faucet attempt.'];
+  lines.push(`Earliest next attempt: ${utc(info.until)} (in ${duration(info.until - now)}).`);
+  const guideNote = info.kind === 'limit'
+    ? 'The faucet did not say how long to wait, so this time is only this guide\'s own minimum, not a time promised by the faucet.'
+    : 'This wait is a precaution set by this guide. It is not a rule enforced by FLOP.';
+  if (info.kind === 'uncertain') lines.push('Why: the last faucet answer was unclear (busy, pending or timeout), so the faucet may still be processing this claim.');
+  else if (info.kind === 'limit') lines.push(LIMIT_WHY[info.limit] || 'Why: the faucet refused the last request because of a restriction.');
+  else if (info.kind === 'refused') lines.push('Why: the faucet said the last claim failed and nothing was paid.');
+  else if (info.kind === 'between') lines.push('Why: two attempts for one claim are at least 2 minutes apart.');
+  else lines.push('Why: a wait was saved after the last attempt.');
+  if (['uncertain', 'limit'].includes(info.kind)) lines.push(info.source === 'server' ? 'The faucet itself asked for this wait.' : guideNote);
+  if (st.lastReason) lines.push('Details of the last answer: ' + clean(st.lastReason, 120));
+  if (st.nonce) lines.push(`Your claim record (nonce ${clean(st.nonce, 20)}) is kept and no new nonce is created. Run the same command after the time above.`);
+  return lines;
+}
+
+// Sorts a CLI result into success, a retryable uncertain result, or a stop.
+function classifyClaim(r) {
+  const ok = r.code === 0 ? parseCliJson(r.stdout) : null;
+  if (ok && hex64(ok.tx_hash)) return { kind: 'success', ok };
+  if (r.interrupted) return { kind: 'interrupted' };
+  if (r.timedOut) return { kind: 'retry', text: 'The faucet did not answer in time.', details: 'timeout' };
+  const e = parseCliJson(r.stderr, r.stdout) || {};
+  const reason = e.reason || '', code = e.code || '';
+  const serverWait = Number.isFinite(e.retry_after_seconds) ? e.retry_after_seconds * 1000 : 0;
+  const details = clean([code, reason, e.status && 'HTTP ' + e.status].filter(Boolean).join(', '), 120);
+  // HTTP 429 always stops the automatic attempts. `rate` tells the caller to apply the cooldown when the faucet gave no time.
+  const rate = e.status === 429 || code === 'RATE_LIMITED';
+  const stop = (keep, text, why, limit = null) => ({ kind: 'stop', keep, text, why, limit, rate, serverWait, details });
+  const retryable = (text) => ({ kind: 'retry', text, serverWait, details });
+  if (r.code === 0) return retryable('The faucet answer was incomplete, so the result is uncertain.');
+  if (REFUSED_NOTHING_PAID.includes(reason)) return stop('refuse', 'The faucet says this claim failed and nothing was paid.');
+  if (reason === 'daily_cap') return stop('keep', 'The faucet shared daily limit is full right now. Nothing was paid.', LIMIT_WHY.daily_cap, 'daily_cap');
+  if (reason === 'agent_daily_cap') return stop('keep', 'This wallet reached the per wallet limit of the faucet. Nothing was paid.', LIMIT_WHY.agent_daily_cap, 'agent_daily_cap');
+  if (reason === 'ip_cooldown') return stop('keep', 'The faucet is not accepting requests from your IP address right now. Nothing was paid.', LIMIT_WHY.ip_cooldown, 'ip_cooldown');
+  if (isWalletCooldown(reason)) return stop('keep', 'This wallet has to wait before it can request again. Nothing was paid.', LIMIT_WHY.wallet_cooldown, 'wallet_cooldown');
+  if (rate) return stop('keep', 'The faucet rate limit applies right now. Nothing was paid.', LIMIT_WHY.rate_unknown, 'rate_unknown');
+  if (reason === 'faucet_busy') return retryable('The faucet is busy (HTTP 503). It may still process this claim. The same claim is checked again.');
+  if (code === 'FAUCET_NOT_OPEN') return stop('keep', 'The faucet is closed right now. Nothing was paid.');
+  if (reason === 'signing_held') return stop('keep', 'The faucet paused its payments. Nothing was paid.');
+  if (reason === 'grant_pending' || code === 'FAUCET_OUTCOME_UNKNOWN' || e.status >= 500 || e.status === 408) {
+    return retryable('The faucet answer is unclear (busy, pending or timeout). The grant may still arrive.');
+  }
+  if (code === 'FAUCET_UNAVAILABLE' && e.retryable === true && (e.nonce || e.faucet_status)) {
+    return retryable('The faucet could not be read, so nothing was sent in this attempt.');
+  }
+  if (!Object.keys(e).length) return retryable('The CLI gave no readable answer.');
+  return stop('keep', 'The faucet refused this claim or the request is not eligible.');
+}
+
+const seenBalance = (bal, target) => Boolean(bal) && bal.latest >= target;
+const iso = (ms) => new Date(ms).toISOString();
+
+async function claimFlow(d) {
+  const say = d.log;
+  const outcome = (name, code) => ({ outcome: name, exitCode: code });
+  const save = (patch) => { d.state = { ...d.state, ...patch, updatedAt: iso(d.now()) }; d.writeState(d.state); };
+  d.state = d.readState() || {};
+
+  let limits;
+  try { limits = await d.fetchLimits(); } catch { say('The faucet did not answer. Nothing was sent. Try again in a few minutes.'); return outcome('stopped', 1); }
+  if (limits?.claimService?.genesisHash !== GENESIS) { say('The faucet reports a different network. Stopping. Nothing was sent.'); return outcome('stopped', 1); }
+  const agent = limits.faucet?.agent || {};
+  const nums = [agent.grantFlop, agent.refillFlop].map((v) => { try { return parseFlop(v); } catch { return null; } }).filter((v) => v);
+  const threshold = nums.length ? nums.reduce((a, b) => (a < b ? a : b)) : UNIT;
+  const signer = limits.faucet?.signer ? normalize(limits.faucet.signer) : null;
+
+  const st = d.state;
+  const wait0 = waitInfo(st);
+  const resuming = ['pending', 'included'].includes(st.status) && /^\d{1,19}$/.test(String(st.nonce));
+  let nonce = resuming ? String(st.nonce) : null, lastBal = null;
+  let single = false, sentRequest = false;
+  const target = () => BigInt(d.state.baseline ?? 0) + threshold;
+
+  const waitFor = async (ms) => {
+    say(`Waiting ${Math.ceil(ms / 1000)} seconds before the next step. Press Ctrl+C to stop safely.`);
+    await d.sleep(ms, d.signal);
+  };
+  const interrupted = () => {
+    // A single attempt that was stopped while it ran may still have reached the faucet, so the cooldown applies.
+    const cool = single && sentRequest;
+    save({ status: d.state.status === 'included' ? 'included' : 'pending', notBefore: d.now() + (cool ? CLAIM_COOLDOWN : CLAIM_MIN_WAIT), waitKind: cool ? 'uncertain' : 'between', waitSource: 'guide' });
+    say(`Stopped. Your claim record is saved (nonce ${nonce}). Run the same command later and it continues with this nonce.`);
+    return outcome('interrupted', 130);
+  };
+  const showWait = (info) => { explainWait(d.state, info, d.now()).forEach((l) => say(l)); return outcome('waiting', 1); };
+
+  // Looks for the faucet's transfer on the chain. A balance that went up is never enough on its own. Blocks that were
+  // already searched are remembered, so a check after a long wait only reads the new blocks.
+  const tryProve = async () => {
+    let fromBlock = d.state.baselineBlock;
+    if (fromBlock === undefined && d.state.startedAt && lastBal) fromBlock = Math.max(0, lastBal.block - Math.ceil((d.now() - Date.parse(d.state.startedAt)) / 1000) - 120);
+    if (Number.isFinite(d.state.proofScannedTo)) fromBlock = Math.max(fromBlock ?? 0, d.state.proofScannedTo + 1);
+    try {
+      const p = await d.proveTransfer({ from: signer, minAmount: threshold, txHash: d.state.txHash, txBlock: d.state.txBlock, fromBlock });
+      if (!p.found && Number.isFinite(p.scannedTo) && p.scannedTo !== d.state.proofScannedTo) save({ proofScannedTo: p.scannedTo });
+      return p;
+    } catch {
+      return { found: false, error: true, reason: 'The chain could not be read for the proof.' };
+    }
+  };
+
+  // Waits a bounded time for the transfer record to become final. Included and finalized are different results.
+  const confirm = async (initial) => {
+    const until = d.now() + FINALITY_WAIT;
+    let p = initial || (await tryProve());
+    for (;;) {
+      if (p.found && d.state.txBlock === undefined) save({ txBlock: p.block });
+      if (p.found && p.finalized) break;
+      if (d.signal?.aborted || d.now() >= until) break;
+      if (p.found) say(`The transfer is in block ${p.block} and not final yet (finalized block: ${p.finalizedBlock}). Checking again...`);
+      await d.sleep(FINALITY_POLL, d.signal);
+      p = await tryProve();
+    }
+    if (p.found && p.finalized) {
+      save({ status: 'done', finalizedAt: iso(d.now()), notBefore: 0 });
+      say(`FINALIZED: the faucet transfer is on the blockchain in finalized block ${p.block}: ${fmt(p.amount)} FLOP${p.from ? ' from ' + p.from : ''}.`);
+      return outcome('finalized', 0);
+    }
+    if (d.signal?.aborted) return interrupted();
+    save({ status: 'included', notBefore: 0 });
+    say(p.found
+      ? `INCLUDED, not final yet: the transfer is in block ${p.block}. No new claim is needed. Run the claim command again in a few minutes to see it finalize.`
+      : 'NOT CONFIRMED yet: no transfer record was found on the blockchain. No new claim is needed. Run the claim command again in a few minutes. It checks the same claim.');
+    return outcome('included', 0);
+  };
+
+  // Before any further faucet attempt the chain is searched for the funding. A higher balance alone is not accepted.
+  const checkBeforeAttempt = async () => {
+    lastBal = (await d.getBalance().catch(() => null)) || lastBal;
+    const p = await tryProve();
+    if (p.found) return p;
+    if (d.state.baseline !== undefined && seenBalance(lastBal, target())) {
+      say('A higher balance alone is not accepted as proof, and no faucet transfer was found yet. The same claim (same nonce) is checked with the faucet instead.');
+    }
+    return null;
+  };
+
+  if (resuming) {
+    say(`Found an unfinished claim (nonce ${nonce}). The same nonce is used. A new nonce is never created for it.`);
+    if (d.allowNew) say('The request for a new claim is ignored while this claim is unfinished.');
+    lastBal = await d.getBalance().catch(() => null);
+    if (st.baseline === undefined && lastBal) save({ baseline: lastBal.latest.toString(), baselineBlock: lastBal.block, baselineNote: 'taken when this record was resumed' });
+    if (d.state.baseline === undefined) say('Note: no starting balance was saved for this claim, so only transfer records can confirm it.');
+    // The time of the last attempt of an old record is its update time, so it is kept before anything else is saved.
+    if (wait0.legacy) save({ lastAttemptAt: iso(wait0.lastAttempt) });
+    const found = await checkBeforeAttempt();
+    if (found) return confirm(found);
+    if (wait0.until > d.now()) return showWait(wait0);
+  } else {
+    if (st.status === 'refused' && !d.allowNew) {
+      say(`The faucet refused the last claim (${clean(st.lastReason || 'no reason recorded', 120)}) and said nothing was paid.`);
+      say(`Its nonce ${clean(st.nonce, 20)} stays in your claim record. This script never starts a new claim on its own after a refusal.`);
+      say('To start a fresh claim on purpose, run: bash scripts/agent.sh claim new');
+      return outcome('stopped', 1);
+    }
+    if (wait0.until > d.now()) return showWait(wait0);
+    if (limits.faucet?.status !== 'open') {
+      say(`The faucet is not open right now (status: ${clean(limits.faucet?.status, 40)}). Nothing was sent. Try again later.`);
+      return outcome('stopped', 1);
+    }
+    try { lastBal = await d.getBalance(); } catch { say('Could not read your balance from the blockchain. Nothing was sent. Try again in a minute.'); return outcome('stopped', 1); }
+  }
+
+  single = resuming && (burstDone(d.state) || d.state.status === 'included');
+  const planned = single ? 1 : Math.max(1, CLAIM_MAX_ATTEMPTS - (resuming ? Number(d.state.attempts) || 0 : 0));
+  if (d.precheck) {
+    say(single
+      ? 'This claim already used its first attempts. This run sends one faucet attempt.'
+      : `This run sends up to ${planned} faucet attempts with the same nonce, at least 2 minutes apart. If the result is still unclear, every later run sends one attempt, at least 30 minutes apart (a precaution of this guide, not a FLOP rule).`);
+    return outcome('ready', 0);
+  }
+  if (!resuming) {
+    nonce = String(d.now());
+    const history = [...(st.history || []), ...(st.nonce ? [{ nonce: st.nonce, status: st.status, txHash: st.txHash, startedAt: st.startedAt, archivedAt: iso(d.now()) }] : [])].slice(-20);
+    d.state = { status: 'pending', nonce, baseline: lastBal.latest.toString(), baselineBlock: lastBal.block, attempts: 0, burstDone: false, notBefore: 0, startedAt: iso(d.now()), history };
+    d.writeState(d.state);
+  } else if (single) {
+    say('This claim gets one faucet attempt per run, at least 30 minutes apart. That minimum is a precaution of this guide, not a rule enforced by FLOP.');
+  }
+
+  for (let i = 0; i < planned; i++) {
+    if (d.signal?.aborted) return interrupted();
+    if (i > 0) {
+      const left = (d.state.notBefore || 0) - d.now();
+      if (left > 0) await waitFor(left);
+      if (d.signal?.aborted) return interrupted();
+      const found = await checkBeforeAttempt();
+      if (found) return confirm(found);
+    }
+
+    const number = (Number(d.state.attempts) || 0) + 1;
+    save({ attempts: number, lastAttemptAt: iso(d.now()) });
+    say(single ? `One attempt (attempt ${number} for this claim) with nonce ${nonce}...` : `Attempt ${number} of ${CLAIM_MAX_ATTEMPTS} with nonce ${nonce}...`);
+    sentRequest = true;
+    const r = await d.runCli(['faucet', 'request', '--nonce', nonce, '--json']);
+    const c = classifyClaim(r);
+
+    if (c.kind === 'success') {
+      say(`The faucet answered: ${clean(c.ok.amount, 20)} FLOP, its own transfer status: ${clean(c.ok.transfer || 'unconfirmed', 20)}, tx ${c.ok.tx_hash}`);
+      say('Checking the transfer on the blockchain...');
+      save({ status: 'included', txHash: c.ok.tx_hash, cliTransfer: clean(c.ok.transfer || 'unconfirmed', 20) });
+      return confirm();
+    }
+    if (c.kind === 'interrupted' || d.signal?.aborted) return interrupted();
+
+    if (c.kind === 'stop') {
+      // A stop ends the first round of attempts. Without a time from the faucet, a rate limit (HTTP 429) uses the cooldown.
+      const waitMs = c.serverWait ? Math.max(c.serverWait, CLAIM_MIN_WAIT) : (c.rate ? CLAIM_COOLDOWN : CLAIM_MIN_WAIT);
+      const until = d.now() + waitMs;
+      save({
+        ...(c.keep === 'refuse' ? { status: 'refused' } : {}),
+        notBefore: until, lastReason: c.details, burstDone: true,
+        waitKind: c.keep === 'refuse' ? 'refused' : 'limit', waitSource: c.serverWait ? 'server' : 'guide', limit: c.limit,
+      });
+      say('Claim not completed.');
+      say(c.text);
+      if (c.why) say(c.why);
+      if (c.details) say('Details: ' + c.details);
+      if (c.why && c.keep !== 'refuse') {
+        say(c.serverWait
+          ? `The faucet asks you to wait ${Math.ceil(c.serverWait / 60000)} minutes.`
+          : 'The faucet did not say how long to wait, so the time below is only this guide\'s own minimum, not a time promised by the faucet.');
+      }
+      say(c.keep === 'refuse'
+        ? `Stopped. The nonce stays in your record. A fresh claim needs your explicit request after ${utc(until)}: bash scripts/agent.sh claim new`
+        : `Stopped without retrying. The claim record is kept. Try again after ${utc(until)}.`);
+      return outcome('stopped', 1);
+    }
+
+    say(c.text);
+    if (c.details) say('Details: ' + c.details);
+    if (i === planned - 1) {
+      // The last attempt of this run was unclear: at least 30 minutes before the next one, longer if the faucet asks.
+      const waitMs = Math.max(c.serverWait || 0, CLAIM_COOLDOWN);
+      save({ notBefore: d.now() + waitMs, lastReason: c.details, burstDone: true, waitKind: 'uncertain', waitSource: (c.serverWait || 0) > CLAIM_COOLDOWN ? 'server' : 'guide', limit: null });
+      say(single
+        ? `This single attempt was unclear too. Your claim record is kept (nonce ${nonce}). No new nonce was created.`
+        : `The result is still uncertain after ${number} attempts. Your claim record is kept (nonce ${nonce}). No new nonce was created.`);
+      say(`The next faucet attempt for this claim is allowed after ${utc(d.now() + waitMs)} (in ${duration(waitMs)}). Every later run sends one attempt, and the blockchain is searched for the funding first.`);
+      say('The 30 minute minimum is a precaution set by this guide, not a rule enforced by FLOP. A longer wait that the faucet asks for is obeyed.');
+      return outcome('exhausted', 1);
+    }
+    const waitMs = Math.max(c.serverWait || 0, CLAIM_MIN_WAIT);
+    if (waitMs > CLAIM_MAX_AUTO_WAIT) {
+      save({ notBefore: d.now() + waitMs, lastReason: c.details, burstDone: true, waitKind: 'uncertain', waitSource: 'server', limit: null });
+      say(`The faucet asks for a longer wait. Your claim record is kept. Run the claim command again after ${utc(d.now() + waitMs)}.`);
+      return outcome('waiting', 1);
+    }
+    save({ notBefore: d.now() + waitMs, lastReason: c.details, waitKind: 'between', waitSource: c.serverWait > CLAIM_MIN_WAIT ? 'server' : 'guide' });
+  }
+  return outcome('exhausted', 1);
+}
+
+const sleepWithDots = (ms, signal) => new Promise((resolve) => {
+  const end = Date.now() + ms;
+  let timer;
+  const finish = () => { clearTimeout(timer); if (signal) signal.removeEventListener('abort', finish); resolve(); };
+  const tick = () => {
+    const rest = end - Date.now();
+    if (rest <= 0) return finish();
+    if (ms > 30000) process.stdout.write('.');
+    timer = setTimeout(tick, Math.min(30000, rest));
+  };
+  if (signal) { if (signal.aborted) return finish(); signal.addEventListener('abort', finish, { once: true }); }
+  tick();
+});
+
+const claimDeps = (addr, stop, args) => ({
+  signal: stop.signal,
+  allowNew: args[0] === 'new',
+  log: (m) => log(m),
+  now: () => Date.now(),
+  sleep: sleepWithDots,
+  readState: () => readJson('claim.json'),
+  writeState: (v) => writeJson('claim.json', v),
+  fetchLimits: async () => { const r = await fetchJson(FAUCET + '/limits', 'The faucet'); if (!r.ok || !r.json) throw Error('no limits'); return r.json; },
+  getBalance: () => withApi((api) => balances(api, addr)),
+  proveTransfer: (o) => withApi((api) => proveTransfer(api, { to: addr, ...o })),
+});
+
+// Runs before the YES question and the password. It sends nothing and needs no password: it looks for funds that
+// already arrived, then stops with the reason and the remaining time when a wait applies. Exit code 3 means handled.
+async function claimCheck(args = []) {
+  const addr = walletAddress();
+  const stop = interruptible();
+  let result;
+  try {
+    result = await claimFlow({ ...claimDeps(addr, stop, args), precheck: true, runCli: async () => { throw Error('The early check never sends a request.'); } });
+  } finally {
+    stop.release();
+  }
+  process.exitCode = result.outcome === 'ready' ? 0 : 3;
+}
+
+async function claim(args = []) {
+  const addr = walletAddress();
+  const stop = interruptible();
+  let result;
+  try {
+    await unlock(process.env.FLOP_PW);
+    result = await claimFlow({ ...claimDeps(addr, stop, args), runCli: (a) => runCli(a, { timeoutMs: CLAIM_CLI_TIMEOUT, signal: stop.signal }) });
+  } finally {
+    delete process.env.FLOP_PW;
+    stop.release();
+  }
+  log();
+  await showBalance().catch(() => log('Could not read your balance right now. Run: bash scripts/agent.sh balance'));
+  process.exitCode = result.exitCode;
+}
+
+// Marks an unfinished claim as handled by hand. The nonce moves to the history list, it is not deleted.
+function forgetClaim() {
+  const st = readJson('claim.json');
+  if (!st || !['pending', 'included'].includes(st.status)) { log('No unfinished local claim.'); return; }
+  const history = [...(st.history || []), { nonce: st.nonce, status: st.status, txHash: st.txHash, startedAt: st.startedAt, archivedAt: iso(Date.now()), note: 'marked as handled by hand' }].slice(-20);
+  writeJson('claim.json', { status: 'idle', notBefore: Date.now() + 60000, history });
+  log('Local claim marker cleared. The old nonce is kept in the history list. The server claim was not changed.');
+}
+
+// Miners
+
+const getTensormesh = () => M.tensormeshMiners({ fetchJson, url: TENSORMESH_URL });
+const getTayadesu = () => M.tayadesuMiners({ fetchJson, minersUrl: MINERS_URL, liveUrl: LIVE_URL });
+
+// Only the miner, endpoint and model of an answer are used, and only to put a listed miner first. Commands are ignored.
+async function getHint(source, model, flop) {
+  const q = new URLSearchParams({ model, flop, maxTokens: String(MAX_TOKENS) });
+  if (source === 'tensormesh') {
+    const r = await fetchJson(`${TENSORMESH_PICK_URL}?${q}`, 'The TensorMesh service');
+    if (!r.ok || !r.json || typeof r.json.miner !== 'string') return null;
+    return { miner: r.json.miner, endpoint: r.json.endpoint, model: r.json.model };
+  }
+  const r = await fetchJson(`${PICK_URL}?${q}`, 'The community miner service');
+  if (!r.ok || !r.json) throw Error(clean(r.json?.message || r.json?.error || r.text, 300) || 'HTTP ' + r.status);
+  const j = r.json;
+  if (j.model !== model || Number(j.max_flop) !== Number(flop)) return null;
+  return { miner: j.miner, endpoint: j.endpoint, model: j.model };
+}
+
+async function showMiners() {
+  const [tm, ty] = await Promise.allSettled([getTensormesh(), getTayadesu()]);
+  if (tm.status === 'fulfilled') {
+    log(`${M.LABEL.tensormesh}. Only miners that pass the checks are counted.\n`);
+    const by = {};
+    for (const c of tm.value.candidates) { const k = c.model; by[k] = by[k] || { n: 0, min: c.min }; by[k].n++; if (c.min < by[k].min) by[k].min = c.min; }
+    for (const [model, v] of Object.entries(by).sort()) log(`${model.padEnd(18)} ${String(v.n).padStart(3)} ready, smallest escrow ${fmt(v.min)} FLOP`);
+    log(`(${tm.value.notReady} not ready, ${tm.value.rejected} rejected by the checks, list updated ${tm.value.updatedAt})`);
+  } else log('TensorMesh list: ' + clean(tm.reason.message, 160));
+  log();
+  if (ty.status === 'fulfilled') {
+    log(`${M.LABEL.tayadesu}. Only miners that appear in both of its lists are shown.\n`);
+    for (const c of ty.value.candidates.sort((a, b) => a.model.localeCompare(b.model) || a.waiting - b.waiting)) {
+      log(`${c.model.padEnd(18)} ${c.name.padEnd(5)} min ${c.min === null ? '?' : fmt(c.min)} FLOP  waiting ${c.waiting}  running ${c.load}${c.busy ? '  BUSY' : ''}`);
+    }
+  } else log('Tayadesu list: ' + clean(ty.reason.message, 160));
+}
+
+// Session plan
+
+async function plan(modelArg) {
+  const addr = walletAddress();
+  const model = modelArg ? String(modelArg).toLowerCase() : undefined;
+  if (model && !MODEL_RE.test(model)) throw Error('Invalid model name.');
+  const s = readJson('session.json');
+  if (s && (s.status === 'running' || s.status === 'uncertain')) {
+    log('A previous session has no final result yet. Checking it first (read only).\n');
+    if (!(await inspectSession(s, { write: true })).cleared) { process.exitCode = 2; return; }
+    log();
+  }
+  await withApi(async (api) => {
+    const bal = await balances(api, addr);
+    const free = bal.finalized;
+    const ed = BigInt(api.consts.balances.existentialDeposit.toString());
+    log('Wallet:', addr);
+    log('Balance:', fmt(free), 'FLOP (finalized)');
+    const sel = await M.selectSession({
+      free, modelArg: model, getTensormesh, getTayadesu, getHint, verify: (c, e) => M.verifyOnChain(api, c, e),
+    });
+    const skipped = () => sel.notes.forEach((n) => log('  Note: ' + n));
+    if (sel.stop) { log('\nNo session was opened. Nothing was spent.\n' + sel.stop); skipped(); process.exitCode = 2; return; }
+    const after = free - sel.escrow - M.OPEN_FEE_ESTIMATE;
+    if (after < ed) { log(`\nNo session was opened. Nothing was spent.\nAfter the escrow and fees less than the ${fmt(ed)} FLOP existential deposit would be left.`); process.exitCode = 2; return; }
+    const c = sel.pick;
+    log('\nProposed session');
+    log('  Source:        ', M.LABEL[sel.source]);
+    log('  Type:          ', sel.kind === 'starter' ? 'Starter session (for wallets under 3.5 FLOP)' : 'Regular session');
+    log('  Model:         ', c.model);
+    log('  Miner:         ', c.miner, `(${c.name})`);
+    log('  Endpoint:      ', c.endpoint);
+    log('  Escrow:        ', fmt(sel.escrow), 'FLOP (paid out in full when the session settles)');
+    log('  Fees:          ', `about ${fmt(M.OPEN_FEE_ESTIMATE)} FLOP for opening the channel. A refused session cost about 0.025 FLOP in fees in a live test.`);
+    log('  Balance after: ', `about ${fmt(after)} FLOP. At least ${fmt(M.FEE_RESERVE)} FLOP must stay free, and the chain keeps ${fmt(ed)} FLOP as existential deposit.`);
+    log('  Checked on chain:', 'the miner is registered, active and calibrated' + (c.modelHash ? ', and the model hash is registered and verified' : '') + (sel.check && sel.check.chainMin !== null ? `. The chain minimum escrow for this miner is ${fmt(sel.check.chainMin)} FLOP.` : '.'));
+    if (sel.warning) log('  Warning:       ', sel.warning);
+    skipped();
+    writeJson('plan.json', {
+      createdAt: Date.now(), wallet: addr, kind: sel.kind, source: sel.source, name: c.name, model: c.model, modelHash: c.modelHash || null,
+      miner: c.miner, endpoint: c.endpoint, escrow: fmt(sel.escrow), escrowRaw: sel.escrow.toString(),
+    });
+  });
+}
+
+// Looking at a session whose result is unclear. Without write it changes nothing on disk, so it is safe while another command runs.
+
+async function inspectSession(s, { write }) {
+  const addr = walletAddress();
+  return withApi(async (api) => {
+    const fin = await CH.finalizedNumber(api);
+    const ids = new Set(s.channel ? [String(s.channel).toLowerCase()] : []);
+    if (!ids.size) {
+      // One run opens one channel, so the scan covers the run itself plus a margin for a late transaction.
+      const to = Math.min(fin, s.finishedBlock !== undefined ? s.finishedBlock + 80 : s.startBlock + 1500);
+      log(`Looking for channels opened by your wallet in blocks ${s.startBlock} to ${to}...`);
+      for (let i = s.startBlock; i <= to && !ids.size; i += CH.SCAN_BATCH) {
+        const batch = Array.from({ length: Math.min(CH.SCAN_BATCH, to - i + 1) }, (_, j) => i + j);
+        const found = await Promise.all(batch.map(async (n) => (await CH.blockEvents(api, n))
+          .filter((e) => e.section === 'computeChannel' && ['ForceOpenRequested', 'ChannelOpened', 'OfferAccepted'].includes(e.method) && normalize(e.data.agent) === addr && hex64(e.data.channelId))
+          .map((e) => String(e.data.channelId).toLowerCase())));
+        found.flat().forEach((c) => ids.add(c));
+      }
+    }
+    if (!ids.size) {
+      const safeAfter = (s.finishedBlock ?? s.startBlock) + 80;
+      if (fin < safeAfter) {
+        log('No channel found yet, but a late transaction is still possible. Wait about two minutes and run: bash scripts/agent.sh status');
+        return { cleared: false, reports: [] };
+      }
+      if (write) writeJson('session.json', { ...s, status: 'closed', note: 'no channel was opened' });
+      log('No channel was opened by your wallet for this attempt. Nothing was spent on a session.');
+      log(write ? 'You can start again.' : 'The next run command will clear the old record and ask you again before spending anything.');
+      return { cleared: true, reports: [] };
+    }
+    const reports = [];
+    for (const id of ids) {
+      const r = await CH.channelReport(api, id, addr, { from: s.startBlock });
+      CH.printChannelReport(r, log);
+      reports.push(r);
+    }
+    if (reports.every((r) => r.state === 'Closed')) {
+      if (write) writeJson('session.json', { ...s, status: 'closed', channel: reports[0].id });
+      log('\nThe channel is closed, so the escrow was either paid out or refunded.');
+      log(write ? 'You can start again. The next run asks for your confirmation again.' : 'The next run command clears the old record and asks for your confirmation again.');
+      return { cleared: true, reports };
+    }
+    if (write) writeJson('session.json', { ...s, status: 'uncertain', channel: reports[0].id });
+    log('\nThe channel is not closed yet. Do not start another session.');
+    const need = CH.describeNeed(reports[0].channel, fin);
+    log(need.text);
+    if (need.action === 'wait') log('Wait, then run: bash scripts/agent.sh status');
+    else if (need.action !== 'none') log('You can complete it now with: bash scripts/agent.sh recover');
+    return { cleared: false, reports, need };
+  });
+}
+
+// The status command: read only and safe while another guide command is running.
+async function statusCommand() {
+  const s = readJson('session.json');
+  if (process.env.GUIDE_LOCK_HELD === '1') log('Another guide command is running right now (probably a session). This is a read only view.\n');
+  if (!s || !['running', 'uncertain'].includes(s.status)) {
+    log('No session is waiting for a result.');
+  } else {
+    await inspectSession(s, { write: false });
+  }
+  const l = readJson('last-session.json');
+  if (l) log('\nLast saved session:', l.settle_tx);
+}
+
+// Recovery. These are the documented, permissionless calls: expire_force_open for a PendingAck channel after its ack
+// deadline, timeout for an Open channel after its maximum duration, and finalize for a force settled channel after
+// its challenge window. Nothing else is ever sent.
+
+const RECOVER_CALLS = {
+  expire_force_open: { call: 'expireForceOpen', expect: 'computeChannel.ForceOpenExpired' },
+  timeout: { call: 'timeout', expect: 'computeChannel.TimedOutRefunded' },
+  finalize: { call: 'finalize', expect: null },
+};
+
+async function recoverPlan(channelArg) {
+  const addr = walletAddress();
+  const s = readJson('session.json');
+  const id = String(channelArg || (s && s.channel) || '').toLowerCase();
+  if (!hex64(id)) throw Error('No channel to recover. Run: bash scripts/agent.sh status');
+  await withApi(async (api) => {
+    const ch = CH.readChannel(await retry(() => api.query.computeChannel.channels(id)));
+    if (!ch) throw Error('That channel does not exist on chain.');
+    if (normalize(ch.agent) !== addr) throw Error('That channel does not belong to your wallet.');
+    const fin = await CH.finalizedNumber(api);
+    const need = CH.describeNeed(ch, fin);
+    log('Channel:', id);
+    log('State:  ', ch.state, `(finalized block ${fin})`);
+    log('Escrow: ', fmt(ch.escrow), 'FLOP');
+    log(need.text);
+    if (!RECOVER_CALLS[need.action]) { process.exitCode = 2; return; }
+    const spec = RECOVER_CALLS[need.action];
+    const info = await api.tx.computeChannel[spec.call](id).paymentInfo(addr);
+    const fee = BigInt(info.partialFee.toString());
+    const b = await balances(api, addr);
+    const ed = BigInt(api.consts.balances.existentialDeposit.toString());
+    log('Call:   ', `computeChannel.${spec.call}(channel), permissionless, documented by FLOP`);
+    log('Estimated fee:', fmt(fee), 'FLOP. The fee is not refunded.');
+    if (b.finalized < fee * 2n + ed) { log('The balance is too low to pay this fee safely. Nothing was sent.'); process.exitCode = 2; return; }
+    writeJson('recover.json', { createdAt: Date.now(), wallet: addr, channel: id, action: need.action });
+  });
+}
+
+async function recoverRun() {
+  const addr = walletAddress();
+  const p = readJson('recover.json');
+  if (!p || p.wallet !== addr || !hex64(p.channel) || !RECOVER_CALLS[p.action] || Date.now() - p.createdAt > 15 * 60000) throw Error('The recovery proposal is missing or older than 15 minutes. Run: bash scripts/agent.sh recover');
+  const pair = await unlock(process.env.FLOP_PW);
+  removeFile('recover.json');
+  await withApi(async (api) => {
+    const ch = CH.readChannel(await retry(() => api.query.computeChannel.channels(p.channel)));
+    const need = CH.describeNeed(ch, await CH.finalizedNumber(api));
+    if (need.action !== p.action) { log('The channel changed since the proposal. Nothing was sent.'); log(need.text); process.exitCode = 2; return; }
+    const spec = RECOVER_CALLS[p.action];
+    log(`Sending computeChannel.${spec.call} once. Waiting for finality, this can take a minute.`);
+    let result;
+    if (p.action === 'finalize') {
+      const r = await runCli(['channel', 'finalize', p.channel, '--json']);
+      result = r.code === 0 ? { ok: true } : { ok: false, uncertain: true, message: clean(r.stderr || r.stdout, 600) };
+    } else {
+      result = await CH.submitExtrinsic(api, api.tx.computeChannel[spec.call](p.channel), pair, { expect: spec.expect });
+    }
+    log(result.ok ? 'The chain accepted the call.' : 'The call was not confirmed: ' + result.message);
+    const after = CH.readChannel(await retry(() => api.query.computeChannel.channels(p.channel)));
+    log('Channel state now:', after ? after.state : 'Missing');
+    const s = readJson('session.json');
+    if (after && after.state === 'Closed' && s && s.channel === p.channel) writeJson('session.json', { ...s, status: 'closed' });
+    if (!result.ok || (after && after.state !== 'Closed' && p.action !== 'finalize')) process.exitCode = 1;
+    if (after && after.state === 'Closed') {
+      const r = await CH.channelReport(api, p.channel, addr, { from: s && s.startBlock });
+      CH.printChannelReport(r, log);
+    }
+  });
+}
+
+// Settlement and voucher verification
+
+async function scanBlock(api, tx, n) {
+  const block = await retry(async () => api.rpc.chain.getBlock(await api.rpc.chain.getBlockHash(n)));
+  const idx = block.block.extrinsics.findIndex((x) => x.hash.toHex() === tx);
+  return idx < 0 ? null : { hash: block.block.header.hash, idx, number: n };
+}
+async function findTx(api, tx, from, { to, waitMs = 0 } = {}) {
+  const deadline = Date.now() + waitMs;
+  let next = from, dots = 0;
+  for (;;) {
+    const fin = await retry(() => CH.finalizedNumber(api));
+    const limit = to === undefined ? fin : Math.min(fin, to);
+    while (next <= limit) {
+      const upto = Math.min(limit, next + 7);
+      const hits = await Promise.all(Array.from({ length: upto - next + 1 }, (_, j) => scanBlock(api, tx, next + j)));
+      const hit = hits.find(Boolean);
+      if (hit) { if (dots) log(); return { hit, fin }; }
+      next = upto + 1;
+      if (++dots % 12 === 0) process.stdout.write('.');
+    }
+    if ((to !== undefined && next > to) || Date.now() >= deadline) { if (dots) log(); return { hit: null, fin, next }; }
+    await sleep(5000);
+  }
+}
+
+async function evaluate(api, found, tx, wallet) {
+  const at = await api.at(found.hash);
+  const events = (await at.query.system.events()).filter((r) => r.phase.isApplyExtrinsic && r.phase.asApplyExtrinsic.toNumber() === found.idx);
+  const r = { block: found.number, tx, wallet, success: false, channel: null, assetUnits: 0n, ledgerUnits: 0n, assetEvents: 0, ledgerEvents: 0, validatorFee: 0n, audit: 0n, reasons: [] };
+  const settled = [], fees = [], audits = [];
+  for (const { event: e } of events) {
+    const name = `${e.section}.${e.method}`, d = e.data.toHuman();
+    if (name === 'system.ExtrinsicSuccess') r.success = true;
+    if (name === 'computeChannel.Settled') settled.push(d);
+    if (name === 'computeChannel.ValidatorFeeAccrued') fees.push(d);
+    if (name === 'computeChannel.AuditFeeEarmarked') audits.push(d);
+    if (name === 'assets.Issued' && normalize(d.owner) === wallet && String(d.assetId).toLowerCase() === VOUCHER) { r.assetUnits += rawNum(d.amount); r.assetEvents++; }
+    if (name === 'ledger.Issued' && normalize(d.beneficiary) === wallet && String(d.instrument).toLowerCase() === VOUCHER) { r.ledgerUnits += rawNum(d.units); r.ledgerEvents++; }
+  }
+  for (const d of settled) {
+    const c = CH.readChannel(await api.query.computeChannel.channels(d.channelId));
+    if (c && normalize(c.agent) === wallet) {
+      r.channel = { id: String(d.channelId).toLowerCase(), state: c.state, escrow: c.escrow, minerPaid: rawNum(d.minerPaid), cooperative: d.cooperative === true || d.cooperative === 'true' };
+      r.validatorFee = fees.filter((x) => x.channelId === d.channelId).reduce((n, x) => n + rawNum(x.amount), 0n);
+      r.audit = audits.filter((x) => x.channelId === d.channelId).reduce((n, x) => n + rawNum(x.amount), 0n);
+      break;
+    }
+  }
+  if (!r.success) r.reasons.push('The transaction did not succeed.');
+  if (!r.channel) r.reasons.push('No settled channel in this transaction belongs to this wallet as the paying agent.');
+  else if (r.channel.state !== 'Closed') r.reasons.push(`The channel is ${r.channel.state}, not Closed.`);
+  if (found.number < FIRST_VOUCHER_BLOCK) r.reasons.push(`Block ${found.number} is before the first eligible block ${FIRST_VOUCHER_BLOCK}.`);
+  if (!r.assetEvents || !r.ledgerEvents) r.reasons.push('The voucher issuance events for this wallet and the Agent voucher instrument were not both found.');
+  else if (r.assetUnits !== r.ledgerUnits) r.reasons.push('assets.Issued and ledger.Issued amounts do not match.');
+  else if (r.assetUnits <= 0n) r.reasons.push('The issued voucher amount is zero.');
+  r.verified = r.reasons.length === 0;
+  return r;
+}
+
+function report(r) {
+  log('\nSettlement block:', r.block);
+  log('Transaction:     ', r.tx);
+  log('Wallet:          ', r.wallet);
+  log('Transaction status:', r.success ? 'SUCCESS' : 'FAILED');
+  if (r.channel) {
+    log('Channel:         ', r.channel.id, `(${r.channel.state})`);
+    log('Cooperative settlement:', r.channel.cooperative ? 'yes' : 'no');
+    log('Escrow:          ', fmt(r.channel.escrow), 'FLOP');
+    log('Paid to miner:   ', fmt(r.channel.minerPaid), 'FLOP');
+    log('Validator fee:   ', fmt(r.validatorFee), 'FLOP');
+    log('Audit reserve:   ', fmt(r.audit), 'FLOP');
+  }
+  log('Agent voucher instrument:', VOUCHER);
+  log('assets.Issued to wallet:', fmt(r.assetUnits), `(${r.assetEvents} event)`);
+  log('ledger.Issued to wallet:', fmt(r.ledgerUnits), `(${r.ledgerEvents} event)`);
+  if (r.verified) log(`\nRESULT: VERIFIED. ${fmt(r.assetUnits)} Agent vouchers were issued to your wallet (one issuance, shown in two events, counted once).`);
+  else { log('\nRESULT: NOT VERIFIED.'); r.reasons.forEach((x) => log(' *', x)); }
+}
+
+async function verifyTx({ tx, wallet, block, from, to, waitMs }) {
+  return withApi(async (api) => {
+    let found;
+    if (block !== undefined) {
+      const fin = await CH.finalizedNumber(api);
+      if (!Number.isSafeInteger(block) || block < 0) throw Error('Invalid block number.');
+      if (block > fin) throw Error(`Block ${block} is not finalized yet (finalized: ${fin}). Try again in a minute.`);
+      found = await scanBlock(api, tx, block);
+      if (!found) throw Error('That transaction is not in that block. Check the block number in the Explorer.');
+    } else {
+      log('Searching finalized blocks from', from, to ? 'to ' + to : 'onward', '...');
+      const res = await findTx(api, tx, from, { to, waitMs });
+      if (!res.hit) {
+        log('\nThe settlement transaction was not found in finalized blocks yet. Voucher NOT verified. Run again in a few minutes: bash scripts/agent.sh verify');
+        return { verified: false, pending: true };
+      }
+      found = res.hit;
+    }
+    const r = await evaluate(api, found, tx, wallet);
+    report(r);
+    return r;
+  });
+}
+
+async function verifyCommand(args) {
+  if (args[0] && hex64(args[0])) {
+    const tx = args[0].toLowerCase();
+    if (!/^\d+$/.test(args[1] || '')) throw Error('Usage: bash scripts/agent.sh verify TX_HASH BLOCK [WALLET_ADDRESS]. Find the block number in the Explorer.');
+    const block = Number(args[1]);
+    const wallet = normalize(args[2] || walletAddress());
+    if (!wallet) throw Error('Invalid wallet address.');
+    return (await verifyTx({ tx, wallet, block })).verified;
+  }
+  const last = readJson('last-session.json');
+  if (!last) throw Error('No saved session yet. Run: bash scripts/agent.sh run');
+  const wallet = walletAddress();
+  if (last.wallet !== wallet) throw Error('The saved session belongs to a different wallet.');
+  const from = await withApi(async (api) => {
+    const c = CH.readChannel(await api.query.computeChannel.channels(last.channel));
+    return c ? c.openedAt : last.startBlock;
+  });
+  return (await verifyTx({ tx: last.settle_tx.toLowerCase(), wallet, from, to: from + 1500 })).verified;
+}
+
+async function example() {
+  log("Example: the guide author's public settlement. Read only, no wallet needed.");
+  return (await verifyTx({ tx: EXAMPLE.tx, wallet: EXAMPLE.wallet, block: EXAMPLE.block })).verified;
+}
+
+// Running a session
+
+function checkPrompt(p) {
+  if (!p || p.length > 300 || /[\x00-\x1f\x7f]/.test(p)) throw Error('The prompt must be 1 to 300 characters on a single line.');
+  return p;
+}
+const endpointOk = (e) => { try { const u = new URL(e); return u.protocol === 'https:' && u.pathname === '/' && !u.search && !u.hash && !u.username && e === u.origin; } catch { return false; } };
+
+async function execute() {
+  const p = readJson('plan.json');
+  const addr = walletAddress();
+  if (!p || p.wallet !== addr || Date.now() - p.createdAt > 15 * 60000) throw Error('The session proposal is missing or older than 15 minutes. Run: bash scripts/agent.sh run');
+  if (!['tensormesh', 'tayadesu'].includes(p.source) || !MODEL_RE.test(p.model) || normalize(p.miner) !== p.miner || !endpointOk(p.endpoint)
+    || (p.source === 'tensormesh' && !hex64(p.modelHash))) throw Error('The session proposal failed validation.');
+  const escrow = parseFlop(p.escrow);
+  if (escrow.toString() !== p.escrowRaw || escrow > M.ESCROW_CAP || escrow < M.STARTER) throw Error('The session proposal failed validation.');
+  const prompt = checkPrompt(process.env.GUIDE_PROMPT);
+  const prev = readJson('session.json');
+  if (prev && ['running', 'uncertain'].includes(prev.status)) throw Error('A previous session has no final result yet. Run: bash scripts/agent.sh status');
+  await unlock(process.env.FLOP_PW);
+
+  // Refresh everything right before spending: balance, fees, the miner lists and the chain records.
+  const start = await withApi(async (api) => {
+    const b = await balances(api, addr);
+    const ed = BigInt(api.consts.balances.existentialDeposit.toString());
+    if (b.finalized < escrow + M.FEE_RESERVE || b.finalized - escrow - M.OPEN_FEE_ESTIMATE < ed) {
+      throw Error(`Balance ${fmt(b.finalized)} FLOP is not enough for the escrow, the fee reserve and the existential deposit. Nothing was spent.`);
+    }
+    const again = await M.revalidate({ plan: p, getTensormesh, getTayadesu, getHint, verify: (c, e) => M.verifyOnChain(api, c, e) });
+    if (!again.ok) throw Error(`${again.reason} Nothing was spent. Run: bash scripts/agent.sh run`);
+    return b.block;
+  });
+  const summary = { kind: p.kind, source: p.source, name: p.name, model: p.model, modelHash: p.modelHash, miner: p.miner, endpoint: p.endpoint, escrow: p.escrow };
+  writeJson('session.json', { status: 'running', startBlock: start, startedAt: new Date().toISOString(), plan: summary });
+  removeFile('plan.json');
+
+  log(`\nOpening a payment channel of ${p.escrow} FLOP with ${p.miner} (${M.LABEL[p.source].split(' (')[0]}).`);
+  log('This can take several minutes. Do not close the terminal or start anything else. Ctrl+C stops it safely.');
+  const stop = interruptible();
+  const monitor = CH.startMonitor({ connect: () => hooks.connect(), addr, startBlock: start, log });
+  let r;
+  try {
+    r = await runCli(['session', 'run', '--via', 'force', '--miner', p.miner, '--endpoint', p.endpoint, '--model', p.model,
+      '--max-flop', p.escrow, '--max-duration', String(MAX_DURATION), '--max-tokens', String(MAX_TOKENS), `--prompt=${prompt}`, '--json'], { signal: stop.signal });
+  } finally {
+    stop.release();
+  }
+  const seenChannel = (await monitor.stop()).channelId;
+  const ok = r.code === 0 ? parseCliJson(r.stdout) : null;
+
+  if (ok && hex64(ok.settle_tx) && hex64(ok.channel)) {
+    const receipt = {
+      wallet: addr, startBlock: start, ...summary, channel: ok.channel.toLowerCase(), settle_tx: ok.settle_tx.toLowerCase(),
+      cooperative: ok.cooperative === true, verified_turns: ok.verified_turns, completion_tokens: ok.completion_tokens, finish_reason: ok.finish_reason, savedAt: new Date().toISOString(),
+    };
+    writeJson('last-session.json', receipt);
+    writeJson(`session-${Date.now()}.json`, receipt);
+    writeJson('session.json', { status: 'settled', startBlock: start, plan: summary, channel: receipt.channel, tx: receipt.settle_tx });
+    log('\nModel reply:\n' + clean(ok.reply, 4000));
+    log('\nChannel:', receipt.channel);
+    log('Settlement transaction:', receipt.settle_tx);
+    log('Cooperative:', receipt.cooperative, '| verified inference turns:', receipt.verified_turns, '| completion tokens:', clean(receipt.completion_tokens, 10));
+    log('\nChecking the settlement and your vouchers on the blockchain. Waiting for finality can take a few minutes.');
+    const from = await withApi(async (api) => {
+      const c = CH.readChannel(await api.query.computeChannel.channels(receipt.channel));
+      return c ? Math.max(start, c.openedAt) : start;
+    });
+    const v = await verifyTx({ tx: receipt.settle_tx, wallet: addr, from, waitMs: 240000 });
+    if (!v.verified) process.exitCode = 3;
+    return;
+  }
+
+  // A failure. The full message is shown, the cost is read from the chain, and nothing new is opened by itself.
+  const e = parseCliJson(r.stderr, r.stdout) || {};
+  const message = clean(e.message || r.stderr || r.stdout || (r.interrupted ? 'Stopped by you with Ctrl+C.' : 'No message.'), 20000);
+  const channel = hex64(e.channel) ? e.channel.toLowerCase() : seenChannel;
+  const finishedBlock = await withApi(async (api) => CH.finalizedNumber(api)).catch(() => start);
+  writeJson('session.json', { status: 'uncertain', startBlock: start, finishedBlock, plan: summary, channel, error: message });
+  log('\nThe session did not finish normally.');
+  log('Complete message from the miner or the CLI:');
+  log(message);
+  if (e.diagnostics) log('Diagnostics:', JSON.stringify(e.diagnostics));
+  if (e.recovery) log('CLI recovery note:', clean(e.recovery, 600));
+  log();
+  CH.explainSessionError(message, e.diagnostics).forEach((l) => log(l));
+  if (channel) log('\nChannel:', channel);
+  log('\nNo new channel is opened automatically. Reading the blockchain now (read only).\n');
+  await inspectSession(readJson('session.json'), { write: true });
+  log('\nTo try again, run: bash scripts/agent.sh run. It asks for your confirmation again.');
+  process.exitCode = 1;
+}
+
+// Entry
+
+async function main() {
+  const [cmd, ...args] = process.argv.slice(2);
+  switch (cmd) {
+    case 'wallet': return createWallet();
+    case 'balance': return showBalance();
+    case 'limits': return showLimits();
+    case 'claim': return claim(args);
+    case 'claim-check': return claimCheck(args);
+    case 'funded': return forgetClaim();
+    case 'miners': return showMiners();
+    case 'plan': return plan(args[0]);
+    case 'execute': return execute();
+    case 'status': return statusCommand();
+    case 'recover-plan': return recoverPlan(args[0]);
+    case 'recover-run': return recoverRun();
+    case 'verify': if (!(await verifyCommand(args))) process.exitCode = process.exitCode || 3; return;
+    case 'example': if (!(await example())) process.exitCode = 3; return;
+    default: throw Error('Unknown command.');
+  }
+}
+
+if (require.main === module) {
+  main().then(() => process.exit(process.exitCode || 0), (e) => { console.error(clean(e.message, 600)); process.exit(1); });
+} else {
+  module.exports = {
+    hooks, claimFlow, classifyClaim, claimCheck, waitInfo, plan, execute, inspectSession, statusCommand, recoverPlan, recoverRun, evaluate, verifyTx, verifyCommand,
+    createWallet, showLimits, showMiners, forgetClaim, balances, unlock, parseCliJson,
+  };
+}

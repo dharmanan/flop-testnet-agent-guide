@@ -1,0 +1,641 @@
+'use strict';
+// Faucet claim flow: automatic retries, nonce protection, transfer proof, refusals and interruption.
+const test = require('node:test');
+const assert = require('node:assert');
+const { tmpDir, flop, hex, ACCT } = require('./helpers.cjs');
+process.env.GUIDE_DIR = tmpDir();
+const { claimFlow, classifyClaim } = require('../scripts/chain.cjs');
+const { GEN, UNIT } = require('./helpers.cjs');
+
+const TX = hex('ab');
+const okLimits = (over = {}) => ({ claimService: { genesisHash: GEN }, faucet: { status: 'open', signer: ACCT.faucet, agent: { grantFlop: 1, refillFlop: 10 } }, ...over });
+const cliOk = (transfer = 'finalized') => ({ code: 0, stdout: JSON.stringify({ amount: 1, tx_hash: TX, transfer, finalized: transfer === 'finalized' }), stderr: '' });
+const cliErr = (o) => ({ code: 1, stdout: '', stderr: JSON.stringify({ ok: false, nonce: '1', ...o }) });
+const UNKNOWN = () => cliErr({ code: 'FAUCET_OUTCOME_UNKNOWN', reason: 'grant_pending', status: 503, retryable: true });
+const FINAL = { found: true, block: 100, amount: UNIT, from: ACCT.faucet, finalized: true, finalizedBlock: 200 };
+const INCLUDED = { found: true, block: 100, amount: UNIT, from: ACCT.faucet, finalized: false, finalizedBlock: 90 };
+const NOTFOUND = { found: false, reason: 'not found' };
+
+function harness({ cli = [], limits = okLimits(), balance, state, start = 1_800_000_000_000, prove, allowNew = false } = {}) {
+  const h = { t: start, sleeps: [], cliCalls: [], proveCalls: [], logs: [], writes: [], state: state ? JSON.parse(JSON.stringify(state)) : null, ac: new AbortController() };
+  const bal = balance || (() => ({ finalized: 5n * UNIT, latest: 5n * UNIT, block: 500 }));
+  const proveFn = prove || ((hh, o) => (o.txHash ? FINAL : NOTFOUND));
+  h.deps = {
+    signal: h.ac.signal, allowNew,
+    log: (m) => h.logs.push(m),
+    now: () => h.t,
+    sleep: async (ms, sig) => { h.sleeps.push(ms); if (sig && sig.aborted) return; h.t += ms; if (h.onSleep) h.onSleep(h); },
+    readState: () => (h.state ? JSON.parse(JSON.stringify(h.state)) : null),
+    writeState: (v) => { h.state = JSON.parse(JSON.stringify(v)); h.writes.push(h.state); },
+    fetchLimits: async () => { if (limits instanceof Error) throw limits; return limits; },
+    getBalance: async () => { const b = bal(h); if (b instanceof Error) throw b; return b; },
+    proveTransfer: async (o) => { h.proveCalls.push(o); const r = typeof proveFn === 'function' ? proveFn(h, o) : proveFn; if (r instanceof Error) throw r; return r; },
+    runCli: async (args) => {
+      h.cliCalls.push({ args, t: h.t });
+      if (h.abortAtCall === h.cliCalls.length) { h.ac.abort(); return { code: null, stdout: '', stderr: '', interrupted: true }; }
+      const next = cli.shift();
+      if (!next) throw Error('unexpected CLI call');
+      return typeof next === 'function' ? next(h) : next;
+    },
+  };
+  return h;
+}
+const nonces = (h) => [...new Set(h.cliCalls.map((c) => c.args[c.args.indexOf('--nonce') + 1]))];
+const gaps = (h) => h.cliCalls.slice(1).map((c, i) => c.t - h.cliCalls[i].t);
+const rose = (hh) => (hh.cliCalls.length ? { finalized: 5n * UNIT, latest: 6n * UNIT, block: 510 } : { finalized: 5n * UNIT, latest: 5n * UNIT, block: 500 });
+
+test('success: the CLI answer plus a finalized transfer record ends the claim', async () => {
+  const h = harness({ cli: [cliOk()] });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'finalized'); assert.equal(r.exitCode, 0);
+  assert.equal(h.cliCalls.length, 1); assert.equal(h.state.status, 'done'); assert.equal(h.state.txHash, TX); assert.equal(h.state.txBlock, 100);
+  assert.equal(h.proveCalls[0].txHash, TX); assert.equal(h.proveCalls[0].from, ACCT.faucet);
+});
+
+test('the live scenario: unclear twice, accepted on the third attempt, same nonce, 120 s apart', async () => {
+  const h = harness({ cli: [UNKNOWN(), UNKNOWN(), cliOk()] });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'finalized'); assert.equal(h.cliCalls.length, 3);
+  assert.equal(nonces(h).length, 1);
+  assert.ok(gaps(h).every((g) => g >= 120000), JSON.stringify(gaps(h)));
+});
+
+test('five unclear answers: stops, keeps the nonce, creates no new one, and a rerun reuses it', async () => {
+  const h = harness({ cli: Array.from({ length: 6 }, UNKNOWN) });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'exhausted'); assert.equal(h.cliCalls.length, 5); assert.equal(nonces(h).length, 1);
+  assert.equal(gaps(h).length, 4); assert.ok(gaps(h).every((g) => g >= 120000));
+  assert.equal(h.state.status, 'pending'); assert.equal(h.state.nonce, nonces(h)[0]);
+  assert.ok(h.state.notBefore >= h.t + 1800000, 'at least 30 minutes after the fifth attempt');
+  const h2 = harness({ cli: [cliOk()], state: h.state, start: h.state.notBefore });
+  const r2 = await claimFlow(h2.deps);
+  assert.equal(r2.outcome, 'finalized'); assert.equal(nonces(h2)[0], h.state.nonce);
+  assert.equal(h2.cliCalls.length, 1, 'a later run sends one attempt');
+});
+
+test('a server retry_after longer than 120 s is obeyed', async () => {
+  const h = harness({ cli: [cliErr({ code: 'FAUCET_OUTCOME_UNKNOWN', status: 503, retry_after_seconds: 400 }), cliOk()] });
+  await claimFlow(h.deps);
+  assert.ok(gaps(h)[0] >= 400000);
+});
+
+test('a wait beyond 15 minutes is saved and not slept through', async () => {
+  const h = harness({ cli: [cliErr({ code: 'FAUCET_OUTCOME_UNKNOWN', status: 503, retry_after_seconds: 3600 })] });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'waiting'); assert.equal(h.sleeps.length, 0); assert.equal(h.state.status, 'pending');
+  assert.ok(h.state.notBefore >= h.t + 3599000);
+  assert.ok(h.logs.some((l) => /UTC/.test(l)), 'times are shown in UTC');
+});
+
+test('grant appears while waiting and its transfer record is found: no second request', async () => {
+  let funded = false;
+  const h = harness({ cli: [UNKNOWN(), () => { throw Error('must not be called'); }], prove: () => (funded ? FINAL : NOTFOUND), balance: () => (funded ? { finalized: 6n * UNIT, latest: 6n * UNIT, block: 600 } : { finalized: 5n * UNIT, latest: 5n * UNIT, block: 500 }) });
+  h.onSleep = () => { funded = true; };
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'finalized'); assert.equal(h.cliCalls.length, 1);
+  assert.equal(h.proveCalls[0].fromBlock, 500, 'the search starts at the block where the claim began');
+});
+
+test('a higher balance without any transfer record is not accepted as proof', async () => {
+  const h = harness({ cli: [UNKNOWN(), cliOk()], balance: () => ({ finalized: 9n * UNIT, latest: 9n * UNIT, block: 500 }), prove: (hh, o) => (o.txHash ? FINAL : NOTFOUND) });
+  h.state = { status: 'pending', nonce: '1796079799549', baseline: (5n * UNIT).toString(), baselineBlock: 400, attempts: 1, notBefore: 0 };
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'finalized');
+  assert.equal(h.cliCalls.length, 2, 'the same claim was checked with the faucet instead of trusting the balance');
+  assert.equal(nonces(h)[0], '1796079799549');
+  assert.ok(h.logs.some((l) => /not accepted as proof/.test(l)));
+});
+
+test('an old balance is not mistaken for the grant', async () => {
+  const h = harness({ cli: Array.from({ length: 5 }, UNKNOWN), balance: () => ({ finalized: 100n * UNIT, latest: 100n * UNIT, block: 500 }) });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'exhausted'); assert.equal(h.cliCalls.length, 5); assert.equal(h.state.status, 'pending');
+  assert.equal(h.proveCalls.length, 4, 'the chain is searched before each of the four retries, and a balance alone never counts');
+});
+
+test('included is reported first and finalized later, as two different results', async () => {
+  let polls = 0;
+  const h = harness({ cli: [cliOk('included')], prove: () => (++polls < 3 ? INCLUDED : FINAL) });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'finalized');
+  assert.ok(h.logs.some((l) => /not final yet/.test(l)));
+  assert.ok(h.logs.some((l) => /FINALIZED/.test(l)));
+});
+
+test('included that never finalizes: bounded wait, state included, a rerun sends no request', async () => {
+  const h = harness({ cli: [cliOk('included')], prove: INCLUDED, balance: rose });
+  const t0 = h.t;
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'included'); assert.equal(r.exitCode, 0);
+  assert.ok(h.t - t0 <= 190000); assert.equal(h.state.status, 'included'); assert.equal(h.state.txBlock, 100);
+  const h2 = harness({ cli: [], state: h.state, prove: FINAL, balance: () => ({ finalized: 6n * UNIT, latest: 6n * UNIT, block: 700 }), start: h.t + 400000 });
+  const r2 = await claimFlow(h2.deps);
+  assert.equal(r2.outcome, 'finalized'); assert.equal(h2.cliCalls.length, 0); assert.equal(h2.state.nonce, h.state.nonce);
+});
+
+test('the CLI says finalized but the chain shows no transfer: not confirmed, never "done"', async () => {
+  const h = harness({ cli: [cliOk('finalized')], prove: NOTFOUND });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'included'); assert.equal(h.state.status, 'included');
+  assert.ok(h.logs.some((l) => /NOT CONFIRMED/.test(l)));
+});
+
+test('the chain cannot be read for the proof: not confirmed, no crash', async () => {
+  const h = harness({ cli: [cliOk('finalized')], prove: Error('rpc down') });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'included'); assert.equal(h.state.status, 'included');
+});
+
+for (const [name, err] of [
+  ['agent_daily_cap', { code: 'RATE_LIMITED', reason: 'agent_daily_cap', status: 429, retry_after_seconds: 7200 }],
+  ['daily_cap', { code: 'RATE_LIMITED', reason: 'daily_cap', status: 429 }],
+  ['ip_cooldown', { code: 'RATE_LIMITED', reason: 'ip_cooldown', status: 429, retry_after_seconds: 1800 }],
+  ['wallet cooldown', { code: 'RATE_LIMITED', reason: 'agent_cooldown', status: 429, retry_after_seconds: 600 }],
+  ['unknown 429 reason', { code: 'RATE_LIMITED', reason: 'something_new', status: 429 }],
+  ['FAUCET_NOT_OPEN', { code: 'FAUCET_NOT_OPEN', retryable: true, nonce: undefined }],
+  ['signing_held', { code: 'FAUCET_REFUSED', reason: 'signing_held', status: 503 }],
+  ['plain 4xx refusal', { code: 'FAUCET_REFUSED', reason: 'bad_signature', status: 400 }],
+  ['FAUCET_UNAVAILABLE without a nonce', { code: 'FAUCET_UNAVAILABLE', retryable: true, nonce: undefined }],
+]) {
+  test(`definite refusal stops without retry and keeps the nonce: ${name}`, async () => {
+    const h = harness({ cli: [cliErr(err), cliOk()] });
+    const r = await claimFlow(h.deps);
+    assert.equal(r.outcome, 'stopped'); assert.equal(r.exitCode, 1);
+    assert.equal(h.cliCalls.length, 1); assert.equal(h.sleeps.length, 0);
+    assert.equal(h.state.status, 'pending'); assert.ok(h.state.nonce); assert.ok(h.state.notBefore > h.t);
+  });
+}
+
+for (const [name, err, expected, other] of [
+  ['ip_cooldown', { code: 'RATE_LIMITED', reason: 'ip_cooldown', status: 429, retry_after_seconds: 1800 }, /IP address cooldown[\s\S]*GitHub Codespaces/, /wallet cooldown|daily distribution/],
+  ['wallet cooldown', { code: 'RATE_LIMITED', reason: 'agent_cooldown', status: 429 }, /wallet cooldown[\s\S]*not to your connection/, /IP address cooldown|daily distribution/],
+  ['agent_daily_cap', { code: 'RATE_LIMITED', reason: 'agent_daily_cap', status: 429 }, /per wallet limit/, /IP address cooldown|daily distribution/],
+  ['daily_cap', { code: 'RATE_LIMITED', reason: 'daily_cap', status: 429 }, /daily distribution limit/, /IP address cooldown|wallet cooldown/],
+]) {
+  test(`the reason for the wait is named separately: ${name}`, async () => {
+    const h = harness({ cli: [cliErr(err)] });
+    await claimFlow(h.deps);
+    const out = h.logs.join('\n');
+    assert.match(out, expected); assert.doesNotMatch(out, other);
+    assert.match(out, /Nothing was paid/); assert.match(out, / UTC/);
+    assert.ok(h.state.nonce); assert.equal(h.state.status, 'pending');
+  });
+}
+
+test('a wait the faucet did not state is shown as this guide\'s own minimum, and a stated one as the faucet\'s', async () => {
+  const none = harness({ cli: [cliErr({ code: 'RATE_LIMITED', reason: 'ip_cooldown', status: 429 })] });
+  await claimFlow(none.deps);
+  assert.match(none.logs.join('\n'), /did not say how long[\s\S]*not a time promised by the faucet/);
+  const given = harness({ cli: [cliErr({ code: 'RATE_LIMITED', reason: 'ip_cooldown', status: 429, retry_after_seconds: 1800 })] });
+  await claimFlow(given.deps);
+  assert.match(given.logs.join('\n'), /asks you to wait 30 minutes/);
+});
+
+test('an unknown 429 reason says so and does not guess a cause', async () => {
+  const h = harness({ cli: [cliErr({ code: 'RATE_LIMITED', reason: 'something_new', status: 429 })] });
+  await claimFlow(h.deps);
+  assert.match(h.logs.join('\n'), /does not know that restriction/);
+});
+
+for (const reason of ['transfer_failed', 'transfer_preparation_failed', 'nonce_reused']) {
+  test(`faucet says nothing was paid (${reason}): record kept as refused, no automatic new nonce`, async () => {
+    const h = harness({ cli: [cliErr({ code: 'FAUCET_REFUSED', reason, status: 500 }), cliOk()] });
+    const r = await claimFlow(h.deps);
+    assert.equal(r.outcome, 'stopped'); assert.equal(h.cliCalls.length, 1);
+    assert.equal(h.state.status, 'refused'); assert.ok(h.state.nonce);
+    const old = h.state.nonce;
+    const h2 = harness({ cli: [cliOk()], state: h.state, start: h.t + 500000 });
+    const r2 = await claimFlow(h2.deps);
+    assert.equal(r2.outcome, 'stopped'); assert.equal(h2.cliCalls.length, 0);
+    assert.ok(h2.logs.some((l) => /claim new/.test(l)));
+    assert.equal(h2.state.nonce, old);
+  });
+}
+
+test('claim new after a refusal: an early run sends nothing, a later one makes a new nonce and archives the old one', async () => {
+  const h = harness({ cli: [cliErr({ code: 'FAUCET_REFUSED', reason: 'transfer_failed', status: 500 })] });
+  await claimFlow(h.deps);
+  const old = h.state.nonce;
+  const early = harness({ cli: [cliOk()], state: h.state, start: h.t + 5000, allowNew: true });
+  const re = await claimFlow(early.deps);
+  assert.equal(re.outcome, 'waiting'); assert.equal(early.cliCalls.length, 0); assert.equal(early.sleeps.length, 0);
+  assert.equal(early.state.nonce, old);
+  const h2 = harness({ cli: [cliOk()], state: h.state, start: h.state.notBefore + 1000, allowNew: true });
+  const r2 = await claimFlow(h2.deps);
+  assert.equal(r2.outcome, 'finalized');
+  assert.ok(BigInt(nonces(h2)[0]) > BigInt(old));
+  assert.ok(h2.state.history.some((x) => x.nonce === old));
+});
+
+test('claim new is ignored while a claim is unfinished: the nonce never changes', async () => {
+  const st = { status: 'pending', nonce: '1796079799549', baseline: (5n * UNIT).toString(), baselineBlock: 400, attempts: 2, notBefore: 0 };
+  const h = harness({ cli: [cliOk()], state: st, allowNew: true });
+  await claimFlow(h.deps);
+  assert.equal(nonces(h)[0], '1796079799549');
+  assert.ok(h.logs.some((l) => /ignored/.test(l)));
+});
+
+test('faucet busy (HTTP 503) is retried with the same nonce, not treated as a new claim', async () => {
+  const busy = () => cliErr({ code: 'FAUCET_REFUSED', reason: 'faucet_busy', status: 503 });
+  const h = harness({ cli: [busy(), busy(), cliOk()] });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'finalized'); assert.equal(h.cliCalls.length, 3); assert.equal(nonces(h).length, 1);
+});
+
+for (const [name, res] of [
+  ['timeout', { code: null, stdout: '', stderr: '', timedOut: true }],
+  ['unreadable output', { code: 1, stdout: '', stderr: 'boom' }],
+  ['limits unreadable, nothing sent', cliErr({ code: 'FAUCET_UNAVAILABLE', retryable: true, nonce: '123' })],
+  ['HTTP 408', cliErr({ code: 'FAUCET_REFUSED', status: 408 })],
+  ['HTTP 502', cliErr({ code: 'FAUCET_OUTCOME_UNKNOWN', status: 502 })],
+  ['success without a transaction hash', { code: 0, stdout: '{"amount":1}', stderr: '' }],
+]) {
+  test(`uncertain results are retried: ${name}`, async () => {
+    const h = harness({ cli: [res, cliOk()] });
+    const r = await claimFlow(h.deps);
+    assert.equal(r.outcome, 'finalized'); assert.equal(h.cliCalls.length, 2); assert.ok(gaps(h)[0] >= 120000);
+  });
+}
+
+test('start conditions: different network, unreachable faucet, closed faucet, unreadable balance all stop before any request or record', async () => {
+  for (const o of [
+    { limits: okLimits({ claimService: { genesisHash: hex('1') } }) },
+    { limits: new Error('down') },
+    { limits: okLimits({ faucet: { status: 'daily_cap_reached', agent: {} } }) },
+    { balance: () => new Error('rpc') },
+  ]) {
+    const h = harness({ ...o, cli: [cliOk()] });
+    const r = await claimFlow(h.deps);
+    assert.equal(r.outcome, 'stopped'); assert.equal(h.cliCalls.length, 0); assert.equal(h.writes.length, 0);
+  }
+});
+
+test('a closed faucet does not block rechecking an existing claim with its own nonce', async () => {
+  const st = { status: 'pending', nonce: '1796079799549', baseline: (5n * UNIT).toString(), baselineBlock: 400, attempts: 1, notBefore: 0 };
+  const h = harness({ limits: okLimits({ faucet: { status: 'daily_cap_reached', agent: {} } }), cli: [cliOk()], state: st });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'finalized'); assert.equal(nonces(h)[0], '1796079799549');
+});
+
+test('a balance read failure during retries does not break the loop', async () => {
+  let n = 0;
+  const h = harness({ cli: [UNKNOWN(), cliOk()], balance: () => (++n === 1 ? { finalized: 5n * UNIT, latest: 5n * UNIT, block: 500 } : new Error('rpc')) });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'finalized'); assert.equal(h.cliCalls.length, 2);
+});
+
+test('the claim record is on disk before the first request is sent', async () => {
+  const h = harness({ cli: [(hh) => { assert.ok(hh.state && hh.state.nonce && hh.state.status === 'pending' && hh.state.baseline && hh.state.baselineBlock === 500); return cliOk(); }] });
+  await claimFlow(h.deps);
+});
+
+test('Ctrl+C while waiting between attempts: safe stop, nonce kept, no further request', async () => {
+  const h = harness({ cli: [UNKNOWN(), () => { throw Error('must not be called'); }] });
+  h.onSleep = (hh) => hh.ac.abort();
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'interrupted'); assert.equal(r.exitCode, 130);
+  assert.equal(h.cliCalls.length, 1); assert.equal(h.state.status, 'pending'); assert.equal(h.state.nonce, nonces(h)[0]);
+});
+
+test('Ctrl+C during a request: outcome unknown, nonce kept as pending', async () => {
+  const h = harness();
+  h.abortAtCall = 1;
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'interrupted'); assert.equal(h.state.status, 'pending'); assert.ok(h.state.nonce); assert.ok(h.state.notBefore > h.t);
+});
+
+test('Ctrl+C while waiting for finality keeps the claim record as included', async () => {
+  const h = harness({ cli: [cliOk('included')], prove: INCLUDED });
+  h.onSleep = (hh) => hh.ac.abort();
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'interrupted'); assert.equal(h.state.status, 'included'); assert.ok(h.state.nonce);
+});
+
+test('a stored wait is never slept through at the start of a run: the run stops and shows the remaining time', async () => {
+  const base = { status: 'pending', nonce: '1796079799549', baseline: (5n * UNIT).toString(), baselineBlock: 400, attempts: 1 };
+  const t = 1_800_000_000_000;
+  for (const ms of [600000, 3600000]) {
+    const h = harness({ cli: [cliOk()], state: { ...base, notBefore: t + ms }, start: t });
+    const r = await claimFlow(h.deps);
+    assert.equal(r.outcome, 'waiting'); assert.equal(h.cliCalls.length, 0); assert.equal(h.sleeps.length, 0);
+    assert.ok(h.logs.some((l) => /Nothing was sent/.test(l)));
+  }
+});
+
+test('a record written by the first version (no baselineBlock) still works and estimates the search start from its time', async () => {
+  const startedAt = new Date(1_800_000_000_000 - 3600 * 1000).toISOString();
+  const st = { status: 'pending', nonce: '1796079799549', baseline: (5n * UNIT).toString(), attempts: 3, notBefore: 0, startedAt };
+  const h = harness({ state: st, cli: [], balance: () => ({ finalized: 6n * UNIT, latest: 6n * UNIT, block: 5000 }), prove: FINAL });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'finalized'); assert.equal(h.cliCalls.length, 0);
+  assert.equal(h.proveCalls[0].fromBlock, 5000 - 3600 - 120);
+  assert.equal(h.state.nonce, '1796079799549');
+});
+
+test('the password never appears in CLI arguments, saved state or logs', async () => {
+  process.env.FLOP_PW = 'hunter2-test-password';
+  const h = harness({ cli: [UNKNOWN(), cliOk()] });
+  await claimFlow(h.deps);
+  for (const c of h.cliCalls) { assert.ok(!c.args.join(' ').includes('hunter2')); assert.deepEqual(c.args.slice(0, 2), ['faucet', 'request']); }
+  assert.ok(!JSON.stringify(h.writes).includes('hunter2')); assert.ok(!h.logs.join('\n').includes('hunter2'));
+  delete process.env.FLOP_PW;
+});
+
+test('a finished claim does not block the next refill claim and is archived, not deleted', async () => {
+  const h = harness({ cli: [cliOk()], state: { status: 'done', nonce: '1796073713713', txHash: TX, notBefore: 0 } });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'finalized'); assert.notEqual(nonces(h)[0], '1796073713713');
+  assert.ok(h.state.history.some((x) => x.nonce === '1796073713713' && x.txHash === TX));
+});
+
+test('a nonce record is never lost: every non success path keeps the nonce', async () => {
+  const scenarios = [
+    Array.from({ length: 5 }, UNKNOWN), [cliErr({ code: 'RATE_LIMITED', reason: 'daily_cap', status: 429 })],
+    [cliErr({ code: 'FAUCET_REFUSED', reason: 'transfer_failed', status: 500 })], [cliOk('included')],
+  ];
+  for (const cli of scenarios) {
+    const h = harness({ cli: cli.slice(), prove: NOTFOUND, state: { status: 'pending', nonce: '1796079799549', baseline: (5n * UNIT).toString(), baselineBlock: 400, attempts: 0, notBefore: 0 } });
+    await claimFlow(h.deps);
+    assert.equal(h.state.nonce, '1796079799549');
+  }
+});
+
+test('classifyClaim: success, malformed success, interrupted, refusal kinds', () => {
+  assert.equal(classifyClaim(cliOk()).kind, 'success');
+  assert.equal(classifyClaim({ code: 0, stdout: '{"amount":1}', stderr: '' }).kind, 'retry');
+  assert.equal(classifyClaim({ code: null, interrupted: true, stdout: '', stderr: '' }).kind, 'interrupted');
+  assert.equal(classifyClaim(cliErr({ reason: 'faucet_busy' })).kind, 'retry');
+  assert.equal(classifyClaim(cliErr({ reason: 'transfer_failed' })).keep, 'refuse');
+});
+
+test('no wording promises protection against double payment', () => {
+  const fs = require('fs');
+  for (const f of ['../scripts/chain.cjs', '../README.md', '../README.tr.md']) {
+    const text = fs.readFileSync(require('path').join(__dirname, f), 'utf8');
+    assert.ok(!/cannot be paid twice|iki kez ödeme almazsınız/i.test(text), f);
+  }
+});
+
+// Retry schedule. Every wait here runs on the fake clock and the mock sleep of the harness: no test waits in real time,
+// and no test talks to the faucet. The 30 minute cooldown is a choice of this guide, not a rule of FLOP.
+
+const MIN = 60000;
+const T0 = 1_800_000_000_000;
+const iso = (ms) => new Date(ms).toISOString();
+const pending = (over = {}) => ({ status: 'pending', nonce: '1796079799549', baseline: (5n * UNIT).toString(), baselineBlock: 400, attempts: 5, notBefore: 0, ...over });
+const rate = (reason, extra = {}) => cliErr({ code: 'RATE_LIMITED', reason, status: 429, ...extra });
+const precheck = (o) => { const h = harness(o); h.deps.precheck = true; h.deps.runCli = async () => { throw Error('the early check must not send a request'); }; return h; };
+async function firstRound() {
+  const h = harness({ cli: Array.from({ length: 6 }, UNKNOWN), start: T0 });
+  h.result = await claimFlow(h.deps);
+  return h;
+}
+
+test('a new claim: five attempts at most, 120 seconds apart, then a 30 minute cooldown', async () => {
+  const h = await firstRound();
+  assert.equal(h.result.outcome, 'exhausted'); assert.equal(h.cliCalls.length, 5); assert.equal(nonces(h).length, 1);
+  assert.deepEqual(h.sleeps, [120000, 120000, 120000, 120000]);
+  assert.equal(h.state.attempts, 5); assert.equal(h.state.burstDone, true);
+  assert.equal(h.state.waitKind, 'uncertain'); assert.equal(h.state.waitSource, 'guide');
+  assert.equal(h.state.notBefore, h.t + 30 * MIN);
+  const out = h.logs.join('\n');
+  assert.match(out, /precaution set by this guide, not a rule enforced by FLOP/);
+  assert.doesNotMatch(out, /IP address|cooldown of the faucet|caus/i, 'no cause is claimed for a later rate limit');
+});
+
+test('an early run sends nothing, names the reason and shows the remaining time in UTC', async () => {
+  const h = await firstRound();
+  const h2 = harness({ state: h.state, start: h.t + 10 * MIN, cli: [cliOk()] });
+  const r = await claimFlow(h2.deps);
+  assert.equal(r.outcome, 'waiting'); assert.equal(h2.cliCalls.length, 0); assert.equal(h2.sleeps.length, 0); assert.equal(h2.writes.length, 0);
+  const out = h2.logs.join('\n');
+  assert.match(out, /Nothing was sent/); assert.match(out, /in 20 minutes 0 seconds/); assert.match(out, / UTC/);
+  assert.match(out, /last faucet answer was unclear/); assert.match(out, /not a rule enforced by FLOP/);
+  assert.match(out, new RegExp('nonce ' + h.state.nonce));
+});
+
+test('after the cooldown every run sends exactly one attempt and never a new nonce', async () => {
+  const h = await firstRound();
+  let state = h.state;
+  const nonce = state.nonce;
+  for (let run = 0; run < 4; run++) {
+    const x = harness({ state, start: state.notBefore, cli: [UNKNOWN(), UNKNOWN()] });
+    const r = await claimFlow(x.deps);
+    assert.equal(r.outcome, 'exhausted'); assert.equal(x.cliCalls.length, 1); assert.equal(x.sleeps.length, 0);
+    assert.equal(x.state.nonce, nonce); assert.equal(x.state.notBefore, x.t + 30 * MIN);
+    assert.ok(x.logs.some((l) => /One attempt \(attempt \d+ for this claim\)/.test(l)));
+    state = x.state;
+  }
+  assert.equal(state.attempts, 9); assert.deepEqual(state.history || [], []);
+});
+
+test('the first round of five is never run again for the same claim, however often the command is started', async () => {
+  const h = await firstRound();
+  let state = h.state, t = h.t, total = h.cliCalls.length;
+  for (const gap of [1, 5, 29, 30, 31, 45, 600, 1440]) {
+    t += gap * MIN;
+    const x = harness({ state, start: t, cli: Array.from({ length: 6 }, UNKNOWN) });
+    await claimFlow(x.deps);
+    assert.ok(x.cliCalls.length <= 1, `at most one attempt per run, got ${x.cliCalls.length} after ${gap} minutes`);
+    total += x.cliCalls.length; state = x.state; t = x.t;
+  }
+  assert.ok(total < 5 + 8 + 1);
+});
+
+test('a longer wait from the faucet is obeyed, a shorter one never goes below the 30 minute cooldown', async () => {
+  const base = await firstRound();
+  const long = harness({ state: base.state, start: base.state.notBefore, cli: [cliErr({ code: 'FAUCET_OUTCOME_UNKNOWN', status: 503, retry_after_seconds: 7200 })] });
+  await claimFlow(long.deps);
+  assert.equal(long.state.notBefore, long.t + 7200000); assert.equal(long.state.waitSource, 'server');
+  const early = harness({ state: long.state, start: long.t + 31 * MIN, cli: [cliOk()] });
+  const r = await claimFlow(early.deps);
+  assert.equal(r.outcome, 'waiting'); assert.equal(early.cliCalls.length, 0);
+  assert.match(early.logs.join('\n'), /The faucet itself asked for this wait/);
+  const short = harness({ state: base.state, start: base.state.notBefore, cli: [cliErr({ code: 'FAUCET_OUTCOME_UNKNOWN', status: 503, retry_after_seconds: 600 })] });
+  await claimFlow(short.deps);
+  assert.equal(short.state.notBefore, short.t + 30 * MIN); assert.equal(short.state.waitSource, 'guide');
+});
+
+test('a long wait from the faucet during the first round ends the round, later runs send one attempt', async () => {
+  const h = harness({ cli: [UNKNOWN(), cliErr({ code: 'FAUCET_OUTCOME_UNKNOWN', status: 503, retry_after_seconds: 3600 })], start: T0 });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'waiting'); assert.equal(h.cliCalls.length, 2); assert.equal(h.state.burstDone, true);
+  const h2 = harness({ state: h.state, start: h.state.notBefore, cli: Array.from({ length: 5 }, UNKNOWN) });
+  await claimFlow(h2.deps);
+  assert.equal(h2.cliCalls.length, 1);
+});
+
+test('HTTP 429 stops the automatic attempts at once and uses the cooldown when the faucet gives no time', async () => {
+  const h = harness({ cli: [UNKNOWN(), rate('ip_cooldown'), cliOk()], start: T0 });
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'stopped'); assert.equal(h.cliCalls.length, 2); assert.equal(h.state.burstDone, true);
+  assert.equal(h.state.notBefore, h.t + 30 * MIN); assert.equal(h.state.waitKind, 'limit'); assert.equal(h.state.limit, 'ip_cooldown');
+  const early = harness({ state: h.state, start: h.t + 5 * MIN, cli: [cliOk()] });
+  await claimFlow(early.deps);
+  const out = early.logs.join('\n');
+  assert.equal(early.cliCalls.length, 0);
+  assert.match(out, /IP address cooldown/); assert.match(out, /not a time promised by the faucet/);
+  const timed = harness({ cli: [rate('ip_cooldown', { retry_after_seconds: 600 })], start: T0 });
+  await claimFlow(timed.deps);
+  assert.equal(timed.state.notBefore, timed.t + 10 * MIN); assert.equal(timed.state.waitSource, 'server');
+});
+
+test('HTTP 429 is never retried, whatever reason it carries, and 503 stays a separate case', async () => {
+  for (const reason of ['faucet_busy', 'grant_pending', 'something_new', 'ip_cooldown', 'agent_cooldown', 'agent_daily_cap', 'daily_cap']) {
+    const c = classifyClaim(rate(reason));
+    assert.equal(c.kind, 'stop', reason); assert.equal(c.rate, true, reason);
+  }
+  assert.equal(classifyClaim(cliErr({ code: 'FAUCET_REFUSED', reason: 'faucet_busy', status: 503 })).kind, 'retry');
+  assert.equal(classifyClaim(cliErr({ code: 'FAUCET_OUTCOME_UNKNOWN', reason: 'grant_pending', status: 503 })).kind, 'retry');
+});
+
+test('each restriction keeps its own reason in the early message', async () => {
+  for (const [reason, expected] of [['ip_cooldown', /IP address cooldown/], ['agent_cooldown', /wallet cooldown/], ['agent_daily_cap', /per wallet limit/], ['daily_cap', /daily distribution limit/], ['something_new', /does not know that restriction/]]) {
+    const h = harness({ cli: [rate(reason)], start: T0 });
+    await claimFlow(h.deps);
+    const early = harness({ state: h.state, start: h.t + MIN, cli: [cliOk()] });
+    const r = await claimFlow(early.deps);
+    assert.equal(r.outcome, 'waiting'); assert.equal(early.cliCalls.length, 0);
+    assert.match(early.logs.join('\n'), expected, reason);
+  }
+});
+
+test('the early check: no request, no state written, and it names what the run would do', async () => {
+  const h = await firstRound();
+  const waiting = precheck({ state: h.state, start: h.t + MIN });
+  const rw = await claimFlow(waiting.deps);
+  assert.equal(rw.outcome, 'waiting'); assert.equal(waiting.cliCalls.length, 0); assert.equal(waiting.writes.length, 0);
+  assert.match(waiting.logs.join('\n'), /Earliest next attempt/);
+  const single = precheck({ state: h.state, start: h.state.notBefore });
+  const rs = await claimFlow(single.deps);
+  assert.equal(rs.outcome, 'ready'); assert.equal(single.writes.length, 0); assert.match(single.logs.join('\n'), /one faucet attempt/);
+  const fresh = precheck({ start: T0 });
+  const rf = await claimFlow(fresh.deps);
+  assert.equal(rf.outcome, 'ready'); assert.equal(fresh.writes.length, 0); assert.equal(fresh.state && fresh.state.nonce, undefined);
+  assert.match(fresh.logs.join('\n'), /up to 5 faucet attempts[\s\S]*30 minutes apart/);
+  const refused = precheck({ state: { status: 'refused', nonce: '1', notBefore: 0 } });
+  assert.equal((await claimFlow(refused.deps)).outcome, 'stopped');
+});
+
+test('the early check finds funds that arrived during the wait and ends the claim without a request', async () => {
+  const h = await firstRound();
+  const x = precheck({ state: h.state, start: h.t + 5 * MIN, prove: FINAL, balance: () => ({ finalized: 6n * UNIT, latest: 6n * UNIT, block: 9000 }) });
+  const r = await claimFlow(x.deps);
+  assert.equal(r.outcome, 'finalized'); assert.equal(x.cliCalls.length, 0); assert.equal(x.state.status, 'done'); assert.equal(x.state.nonce, h.state.nonce);
+});
+
+test('the chain is searched for the funding before every retry, and a transfer found stops the retries', async () => {
+  const h = harness({ cli: Array.from({ length: 6 }, UNKNOWN) });
+  await claimFlow(h.deps);
+  assert.equal(h.proveCalls.length, 4);
+  const found = harness({ cli: [UNKNOWN(), UNKNOWN(), cliOk()], prove: (hh) => (hh.cliCalls.length >= 2 ? FINAL : NOTFOUND) });
+  const r = await claimFlow(found.deps);
+  assert.equal(r.outcome, 'finalized'); assert.equal(found.cliCalls.length, 2);
+  const single = harness({ state: pending({ burstDone: true, waitKind: 'uncertain', notBefore: T0 }), start: T0 + 1, cli: [cliOk()], prove: FINAL });
+  const rs = await claimFlow(single.deps);
+  assert.equal(rs.outcome, 'finalized'); assert.equal(single.cliCalls.length, 0);
+});
+
+test('blocks that were already searched are not searched again, also after a restart', async () => {
+  const prove = (hh, o) => ({ found: false, scannedTo: (o.fromBlock || 0) + 100 });
+  const h = harness({ cli: [UNKNOWN(), UNKNOWN(), UNKNOWN(), UNKNOWN(), UNKNOWN()], prove });
+  await claimFlow(h.deps);
+  assert.deepEqual(h.proveCalls.map((c) => c.fromBlock), [500, 601, 702, 803]);
+  const after = harness({ state: h.state, start: h.state.notBefore, cli: [UNKNOWN()], prove });
+  await claimFlow(after.deps);
+  assert.equal(after.proveCalls[0].fromBlock, 904);
+});
+
+test('a record from the first version with five attempts waits 30 minutes from its last attempt, and the wait does not grow', async () => {
+  const legacy = pending({ notBefore: T0 + 2 * MIN, updatedAt: iso(T0), startedAt: iso(T0 - 600000) });
+  const a = harness({ state: legacy, start: T0 + 10 * MIN, cli: [cliOk()] });
+  const ra = await claimFlow(a.deps);
+  assert.equal(ra.outcome, 'waiting'); assert.equal(a.cliCalls.length, 0);
+  assert.match(a.logs.join('\n'), /in 20 minutes 0 seconds/);
+  assert.equal(a.state.lastAttemptAt, iso(T0), 'the old update time is kept as the last attempt time');
+  const b = harness({ state: a.state, start: T0 + 20 * MIN, cli: [cliOk()] });
+  await claimFlow(b.deps);
+  assert.match(b.logs.join('\n'), /in 10 minutes 0 seconds/);
+  const c = harness({ state: b.state, start: T0 + 30 * MIN + 1000, cli: [UNKNOWN(), UNKNOWN()] });
+  const rc = await claimFlow(c.deps);
+  assert.equal(c.cliCalls.length, 1); assert.equal(rc.outcome, 'exhausted'); assert.equal(c.state.nonce, legacy.nonce);
+});
+
+test('older records: unfinished first round continues with the attempts left, others keep working', async () => {
+  const two = harness({ state: pending({ attempts: 2 }), start: T0, cli: Array.from({ length: 6 }, UNKNOWN) });
+  const r = await claimFlow(two.deps);
+  assert.equal(r.outcome, 'exhausted'); assert.equal(two.cliCalls.length, 3); assert.equal(two.state.attempts, 5);
+  assert.ok(two.logs.some((l) => /Attempt 5 of 5/.test(l)));
+  const noTime = harness({ state: pending({ notBefore: T0 - 1000 }), start: T0, cli: [UNKNOWN(), UNKNOWN()] });
+  await claimFlow(noTime.deps);
+  assert.equal(noTime.cliCalls.length, 1, 'no update time and no wait kind: only the stored wait counts, and one attempt is sent');
+  const included = harness({ state: pending({ status: 'included', txHash: TX, attempts: 1 }), start: T0, cli: [cliOk('included')], prove: (hh, o) => (o.txHash && hh.cliCalls.length ? INCLUDED : NOTFOUND) });
+  await claimFlow(included.deps);
+  assert.equal(included.cliCalls.length, 1);
+  const bare = harness({ state: { status: 'pending', nonce: '1796079799549', attempts: 1, notBefore: 0 }, start: T0, cli: [cliOk()] });
+  assert.equal((await claimFlow(bare.deps)).outcome, 'finalized');
+});
+
+test('Ctrl+C in the first round keeps the count: the five attempts are still five in total', async () => {
+  const h = harness({ cli: [UNKNOWN(), UNKNOWN()], start: T0 });
+  h.abortAtCall = 3;
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'interrupted'); assert.equal(h.state.attempts, 3); assert.ok(!h.state.burstDone);
+  const soon = harness({ state: h.state, start: h.t + 30000, cli: [cliOk()] });
+  assert.equal((await claimFlow(soon.deps)).outcome, 'waiting'); assert.equal(soon.cliCalls.length, 0);
+  const h2 = harness({ state: h.state, start: h.state.notBefore, cli: Array.from({ length: 6 }, UNKNOWN) });
+  const r2 = await claimFlow(h2.deps);
+  assert.equal(r2.outcome, 'exhausted'); assert.equal(h2.cliCalls.length, 2); assert.equal(h2.state.attempts, 5);
+  assert.equal(nonces(h2)[0], h.state.nonce);
+});
+
+test('Ctrl+C during a single attempt applies the 30 minute cooldown, while waiting it does not', async () => {
+  const state = pending({ burstDone: true, waitKind: 'uncertain', notBefore: T0 });
+  const h = harness({ state, start: T0 + 1000 });
+  h.abortAtCall = 1;
+  const r = await claimFlow(h.deps);
+  assert.equal(r.outcome, 'interrupted'); assert.equal(h.state.notBefore, h.t + 30 * MIN); assert.equal(h.state.nonce, state.nonce);
+  const w = harness({ cli: [UNKNOWN(), () => { throw Error('must not be called'); }], start: T0 });
+  w.onSleep = (hh) => hh.ac.abort();
+  await claimFlow(w.deps);
+  assert.equal(w.state.notBefore, w.t + 2 * MIN, 'a stop while waiting between attempts keeps the 120 second gap');
+});
+
+test('restart and a reopened Codespace: the record alone carries the attempts, the wait and the nonce', async () => {
+  const h = await firstRound();
+  const saved = JSON.parse(JSON.stringify(h.state));
+  for (const key of ['nonce', 'attempts', 'burstDone', 'notBefore', 'waitKind', 'waitSource', 'lastAttemptAt', 'baseline', 'baselineBlock']) assert.ok(saved[key] !== undefined, key);
+  const restarted = harness({ state: saved, start: h.t + 12 * MIN, cli: [cliOk()] });
+  await claimFlow(restarted.deps);
+  assert.match(restarted.logs.join('\n'), /in 18 minutes 0 seconds/); assert.equal(restarted.cliCalls.length, 0);
+  const reopened = harness({ state: saved, start: h.t + 10 * 3600000, cli: [UNKNOWN(), UNKNOWN()] });
+  await claimFlow(reopened.deps);
+  assert.equal(reopened.cliCalls.length, 1); assert.equal(reopened.state.nonce, saved.nonce);
+});
+
+test('hours of cooldowns run on the fake clock and take no real time', async () => {
+  const real = Date.now();
+  const h = await firstRound();
+  let state = h.state;
+  for (let i = 0; i < 6; i++) { const x = harness({ state, start: state.notBefore, cli: [UNKNOWN()] }); await claimFlow(x.deps); state = x.state; }
+  assert.ok(state.notBefore - T0 > 3 * 3600000, 'simulated time passed');
+  assert.ok(Date.now() - real < 5000, 'real time did not');
+});
+
+test('the wording calls the 30 minutes a choice of this guide and claims no proven cause for a rate limit', () => {
+  const fs = require('fs'), path = require('path');
+  for (const f of ['../scripts/chain.cjs', '../README.md', '../README.tr.md']) {
+    const text = fs.readFileSync(path.join(__dirname, f), 'utf8');
+    assert.ok(!/(too many|repeated|extra) (retries|attempts|requests) (cause|caused|trigger|triggered)/i.test(text), f);
+    assert.ok(!/(30 minutes|30 dakika)[^.\n]{0,60}(required by FLOP|FLOP zorunlu)/i.test(text), f);
+  }
+});
+
+test('agent.sh runs the early check before the YES question and before the password, and stops quietly when it handled the run', () => {
+  const fs = require('fs'), path = require('path');
+  const sh = fs.readFileSync(path.join(__dirname, '../scripts/agent.sh'), 'utf8');
+  const part = sh.slice(sh.indexOf('\nclaim)'), sh.indexOf('\nfunded)'));
+  const check = part.indexOf('chain claim-check'), yes = part.indexOf('Type YES'), pw = part.indexOf('\n  password'), run = part.indexOf('chain claim "');
+  assert.ok(check > 0 && check < yes && yes < pw && pw < run, 'order: early check, YES, password, claim');
+  assert.match(part, /\[\[ \$rc -ne 3 \]\] \|\| exit 0/);
+});
