@@ -3,6 +3,8 @@
 // which the recover command calls once, after an explicit YES and the wallet password.
 const { fmt, rawNum, hex64, sleep, clean, retry, normalize, MAX_DURATION } = require('./common.cjs');
 
+const { bounded, transition } = require('./lifecycle.cjs');
+
 const ACK_WINDOW_BLOCKS = 600;
 const SCAN_BATCH = 8;
 const TERMINAL = ['Settled', 'ForceOpenExpired', 'TimedOutRefunded', 'DegradedRefunded', 'CertificateSettled', 'UnrecoverableTranscriptVoided'];
@@ -105,7 +107,7 @@ const stateAtBlock = async (api, n, addr) => accountState(api, await retry(() =>
 // verdict: 'none' (nothing signed, and nothing can still arrive), 'early' (nothing yet, a late inclusion is still possible),
 // 'pending' (the node shows a transaction of this wallet waiting), 'channels' (the wallet's own extrinsics opened these
 // channels), 'unknown' (an assumption could not be checked: use the slow scan).
-async function walletEvidence(api, addr, { startBlock, startNonce, startAlive, finishedBlock, finishedHead }) {
+async function walletEvidence(api, addr, { startBlock, startNonce, startAlive, finishedBlock, finishedHead, progress = () => {} }) {
   const out = { verdict: 'unknown', reason: '', channels: [], blocks: [], finalized: null, nonceNow: null, nonceStart: null, next: null, waitBlocks: 0, samples: 0 };
   const unknown = (reason) => { out.verdict = 'unknown'; out.reason = reason; return out; };
   try {
@@ -127,6 +129,7 @@ async function walletEvidence(api, addr, { startBlock, startNonce, startAlive, f
     const saved = Number.isSafeInteger(startNonce) && startNonce >= 0 && typeof startAlive === 'boolean' ? { nonce: startNonce, alive: startAlive } : null;
     // Two reads at a time: the public RPC rate limits bursts, and a 429 would only turn the check into 'unknown'.
     for (let i = 0; i < points.length; i += 2) {
+      progress(`Account history samples ${i + 1}–${Math.min(i + 2, points.length)} of ${points.length}...`);
       const part = await Promise.all(points.slice(i, i + 2).map((n, j) => (i + j === 0 && saved ? saved : stateAtBlock(api, n, addr))));
       states.push(...part);
     }
@@ -160,6 +163,7 @@ async function walletEvidence(api, addr, { startBlock, startNonce, startAlive, f
         let hi = blockOf(hiIdx);
         while (hi - lo > 1) {
           const mid = lo + Math.floor((hi - lo) / 2);
+          progress(`Locating wallet transaction at block ${mid}...`);
           const st = await stateAtBlock(api, mid, addr);
           if (!st) return unknown('The account could not be read while locating its transactions.');
           if (st.nonce > base) hi = mid; else lo = mid;
@@ -186,6 +190,62 @@ async function walletEvidence(api, addr, { startBlock, startNonce, startAlive, f
   } catch (e) {
     return unknown('The chain could not be read for this check (' + clean(e && e.message, 80) + ').');
   }
+}
+
+// Positive-only fast path: find an actual ForceOpenRequested/OfferAccepted event.
+// It never proves absence. Reaping or missing history must not clear a payment record.
+async function discoverChannel(api, addr, s, { fin, checkpoint = {}, save = () => {}, progress = () => {} } = {}) {
+  if (!Number.isSafeInteger(s.startBlock) || !Number.isSafeInteger(s.startNonce) || !s.startAlive || fin <= s.startBlock) return null;
+  const read = async n => {
+    const state = await bounded(stateAtBlock(api, n, addr), 35000, `Account at block ${n}`);
+    if (!state || !state.alive || state.nonce < s.startNonce) throw Error('Account history is unavailable or the nonce reset.');
+    return state.nonce > s.startNonce;
+  };
+  let bracket = checkpoint.nonce;
+  if (!bracket || bracket.lo < s.startBlock || bracket.hi > fin) {
+    progress(`Reading account at finalized block ${fin}...`);
+    if (!await read(fin)) return null;
+    bracket = { lo: s.startBlock, hi: fin };
+    save({ nonce: bracket });
+  }
+  const n = await transition({ ...bracket, read, progress, checkpoint: b => save({ nonce: b }) });
+  progress(`Reading payment events in block ${n}...`);
+  const evs = await bounded(blockEvents(api, n), 35000, 'Payment events');
+  const matches = evs.filter(e => e.section === 'computeChannel' && ['ForceOpenRequested', 'OfferAccepted'].includes(e.method) && e.data && normalize(e.data.agent) === addr && hex64(e.data.channelId) && (!s.plan?.miner || normalize(e.data.miner) === s.plan.miner) && (!s.plan?.escrow || (e.data.escrow !== undefined && rawNum(e.data.escrow) === require('./common.cjs').parseFlop(s.plan.escrow))));
+  const ids = [...new Set(matches.map(e => String(e.data.channelId).toLowerCase()))];
+  return ids.length === 1 ? { id: ids[0], block: n } : null;
+}
+
+// A Closed state is terminal for this channel ID. Locate its first closed finalized
+// block and require an exact terminal event plus ExtrinsicSuccess before using it.
+async function locateClosure(api, id, addr, { from, fin, checkpoint = {}, save = () => {}, progress = () => {} }) {
+  const read = async n => {
+    const hash = await bounded(api.rpc.chain.getBlockHash(n), 30000, 'Block hash');
+    const at = await bounded(api.at(hash), 30000, 'Historical API');
+    const c = readChannel(await bounded(at.query.computeChannel.channels(id), 30000, 'Channel state'));
+    if (c && normalize(c.agent) !== addr) throw Error('Channel owner mismatch.');
+    if (c && !['PendingAck', 'Open', 'Settling', 'Closed'].includes(c.state)) throw Error('Unexpected channel state.');
+    return c?.state === 'Closed';
+  };
+  let bracket = checkpoint.close;
+  if (!bracket || bracket.lo < from || bracket.hi > fin) {
+    progress(`Checking channel history at block ${from}...`);
+    if (from >= fin || await read(from)) return null;
+    if (!await read(fin)) return null;
+    bracket = { lo: from, hi: fin }; save({ close: bracket });
+  }
+  const n = await transition({ ...bracket, read, progress, checkpoint: b => save({ close: b }) });
+  progress(`Reading closing transaction at block ${n}...`);
+  const hash = await bounded(api.rpc.chain.getBlockHash(n), 30000, 'Closing block hash');
+  const at = await bounded(api.at(hash), 30000, 'Closing block API');
+  const evs = (await bounded(at.query.system.events(), 30000, 'Closing events')).map(toPlain);
+  const matches = evs.filter(e => e.section === 'computeChannel' && TERMINAL.includes(e.method) && String(e.data?.channelId).toLowerCase() === id && e.idx !== null && evs.some(x => x.idx === e.idx && x.section === 'system' && x.method === 'ExtrinsicSuccess'));
+  if (matches.length !== 1) return null;
+  const block = await bounded(api.rpc.chain.getBlock(hash), 30000, 'Closing extrinsic');
+  const terminal = matches[0];
+  const tx = block.block.extrinsics[terminal.idx]?.hash.toHex();
+  if (!hex64(tx)) return null;
+  return { terminal: { block: n, method: terminal.method, data: terminal.data }, found: { hash, number: n, idx: terminal.idx }, tx };
 }
 
 // What the runtime documents for a channel in this state. The three calls are permissionless: expire_force_open
@@ -264,7 +324,8 @@ function printChannelReport(r, log) {
   } else if (r.state === 'Closed') {
     log('  The channel is closed, but this check did not find the closing event in the scanned blocks.');
   }
-  log(`  Transaction fees your wallet paid for this channel: ${fmt(r.fees)} FLOP${r.scanned ? ` (blocks ${r.scanned[0]} to ${r.scanned[1]})` : ''}`);
+  if (r.fees === null) log('  Total transaction fees were not independently located.');
+  else log(`  Transaction fees your wallet paid for this channel: ${fmt(r.fees)} FLOP${r.scanned ? ` (blocks ${r.scanned[0]} to ${r.scanned[1]})` : ''}`);
   if (r.refunded !== null && r.escrow !== null) {
     log(r.refunded === r.escrow ? '  The whole escrow came back. This session cost fees only.' : `  Refunded ${fmt(r.refunded)} of ${fmt(r.escrow)} FLOP.`);
   }
@@ -298,8 +359,41 @@ function explainSessionError(message, diagnostics) {
   return lines;
 }
 
+// In a live payment, avoid a second continuous block scanner competing with the CLI.
+function watchFinalized({ connect, addr, startBlock, startNonce, plan, onChannel, log }) {
+  let stopped = false, channelId = null, api, last, timer, wake;
+  const pause = () => new Promise(resolve => { wake = resolve; timer = setTimeout(resolve, 15000); });
+  const loop = (async () => {
+    try {
+      await pause();
+      if (stopped || !Number.isSafeInteger(startNonce)) return;
+      api = await connect();
+      if (stopped) return;
+      const cp = {};
+      while (!stopped) {
+        try {
+          const fin = await bounded(finalizedNumber(api), 30000, 'Monitor finalized head');
+          if (stopped) break;
+          if (!channelId) {
+            const hit = await discoverChannel(api, addr, { startBlock, startNonce, startAlive: true, plan }, { fin, checkpoint: cp, save: x => { if (stopped) throw Error('Monitor stopped'); Object.assign(cp, x); }, progress: m => { if (stopped) throw Error('Monitor stopped'); log('  chain: ' + m); } });
+            if (hit && !stopped) { channelId = hit.id; onChannel(channelId, hit.block); log(`  chain: payment channel found in finalized block ${hit.block}: ${channelId}`); }
+          }
+          if (channelId && !stopped) {
+            const c = readChannel(await bounded(api.query.computeChannel.channels(channelId), 30000, 'Monitor channel state'));
+            if (!stopped && c && c.state !== last) { last = c.state; log('  chain: channel state is ' + last); }
+          }
+        } catch { if (!stopped) log('  chain: RPC read failed; payment outcome remains unconfirmed.'); }
+        if (!stopped) await pause();
+      }
+    } catch { if (!stopped) log('  chain: live status unavailable.'); }
+    finally { if (api) await bounded(Promise.resolve(api.disconnect()), 2000, 'Monitor disconnect').catch(() => {}); }
+  })();
+  return { stop: async () => { stopped = true; clearTimeout(timer); wake?.(); if (api) await bounded(Promise.resolve(api.disconnect()), 2000, 'Monitor disconnect').catch(() => {}); await bounded(loop, 2000, 'Monitor stop').catch(() => {}); return { channelId }; } };
+}
+
 // Watches the chain while the CLI works and reports only what the blockchain shows. Failures here never stop the run.
-function startMonitor({ connect, addr, startBlock, log, sleep: sl = sleep, now = Date.now, intervalMs = 6000, quietMs = 30000 }) {
+function startMonitor({ connect, addr, startBlock, startNonce, plan, onChannel, log, sleep: sl = sleep, now = Date.now, intervalMs = 6000, quietMs = 30000 }) {
+  if (onChannel) return watchFinalized({ connect, addr, startBlock, startNonce, plan, onChannel, log });
   let stopped = false, channelId = null, last = null, next = startBlock + 1, warned = false;
   const t0 = now();
   let lastNote = t0;
@@ -347,7 +441,7 @@ function startMonitor({ connect, addr, startBlock, log, sleep: sl = sleep, now =
     }
     try { await api.disconnect(); } catch { /* ignore */ }
   })();
-  return { stop: async () => { stopped = true; await loop; return { channelId }; } };
+  return { stop: async () => { stopped = true; await bounded(loop, 5000, 'Monitor stop').catch(() => {}); return { channelId }; } };
 }
 
 function describeError(api, err) {
@@ -377,5 +471,5 @@ function submitExtrinsic(api, tx, pair, { expect, timeoutMs = 240000 } = {}) {
 
 module.exports = {
   ACK_WINDOW_BLOCKS, SCAN_BATCH, TERMINAL, readChannel, finalizedNumber, blockEvents, describeNeed, channelReport, printChannelReport,
-  explainSessionError, startMonitor, submitExtrinsic, walletEvidence, accountNonce, accountState, inclusionBound, SAFE_AFTER_BLOCKS, LEGACY_LAG_MARGIN, SAMPLE_GAP,
+  explainSessionError, startMonitor, submitExtrinsic, discoverChannel, locateClosure, walletEvidence, accountNonce, accountState, inclusionBound, SAFE_AFTER_BLOCKS, LEGACY_LAG_MARGIN, SAMPLE_GAP,
 };

@@ -144,12 +144,12 @@ test('plan: an unfinished session with an open channel blocks a new plan', async
   assert.equal(state('session.json').status, 'uncertain');
 });
 
-test('plan: a closed channel from a failed session clears the old record and proposes again, never spending', async () => {
+test('plan: a bare Closed state without a proven terminal event does not clear the old record', async () => {
   reset();
   chain.setChannel(CH_ID, channelJson({ openedAt: 992, state: { closed: null } }));
   putState('session.json', { status: 'uncertain', startBlock: 990, channel: CH_ID });
   await capture(() => c.plan());
-  assert.equal(state('session.json').status, 'closed'); assert.ok(exists('plan.json')); assert.equal(cliCalls().length, 0);
+  assert.equal(state('session.json').status, 'uncertain'); assert.equal(exists('plan.json'), false); assert.equal(cliCalls().length, 0);
 });
 
 test('execute success: the CLI call is built from checked values, the voucher is verified, the password stays in the environment', async () => {
@@ -165,6 +165,7 @@ test('execute success: the CLI call is built from checked values, the voucher is
   chain.event(450001, 'assets', 'Issued', { assetId: VOUCHER, owner: ADDR, amount: human(flop('0.9')) }, 0);
   chain.event(450001, 'ledger', 'Issued', { instrument: VOUCHER, beneficiary: ADDR, units: human(flop('0.9')) }, 0);
   chain.event(450001, 'system', 'ExtrinsicSuccess', {}, 0);
+  chain.setChannelHistory(CH_ID, [[449990, channelJson({ openedAt: 449990, state: { open: null } })], [450001, channelJson({ openedAt: 449990, state: { closed: null } })]]);
   chain.block(450001);
   process.env.FAKE_CHANNEL = CH_ID; process.env.FAKE_TX = SETTLE_TX;
   queue('session-ok');
@@ -189,6 +190,9 @@ test('execute failure with HTTP 402: the full message is shown, the refund and t
   openedChannel({ state: { closed: null } });
   chain.event(1600, 'computeChannel', 'ForceOpenExpired', { channelId: CH_ID, miner: ACCT.tmMiner, refunded: human(flop('0.9')), failedAcks: '1' }, 2);
   chain.event(1600, 'transactionPayment', 'TransactionFeePaid', { who: ADDR, actualFee: human(16719682643643674n) }, 2);
+  chain.event(1600, 'system', 'ExtrinsicSuccess', {}, 2);
+  chain.extrinsic(1600, hex('a')); chain.extrinsic(1600, hex('b')); chain.extrinsic(1600, hex('c'));
+  chain.setChannelHistory(CH_ID, [[992, channelJson({ openedAt: 992, state: { pendingAck: { ackDeadline: 1592 } } })], [1600, channelJson({ openedAt: 992, state: { closed: null } })]]);
   await startSession();
   const longMsg = 'HTTP 402 Payment Required: ' + 'starter places for today are used up for this miner. '.repeat(12) + 'END-OF-MESSAGE';
   process.env.FAKE_CHANNEL = CH_ID; process.env.FAKE_MESSAGE = longMsg;
@@ -197,7 +201,7 @@ test('execute failure with HTTP 402: the full message is shown, the refund and t
   assert.ok(out.includes('END-OF-MESSAGE'), 'the miner message is not cut off');
   assert.match(out, /answered HTTP 402/); assert.match(out, /starter session places/); assert.match(out, /fees .* are not refunded/);
   assert.match(out, /Escrow refunded: 0\.9 FLOP/); assert.match(out, /The whole escrow came back\. This session cost fees only\./);
-  assert.match(out, /Transaction fees your wallet paid for this channel: 0\.025352346958360235 FLOP/);
+  assert.match(out, /Total transaction fees were not independently located/);
   assert.match(out, /No new channel is opened automatically/);
   assert.equal(cliCalls().length, 1); assert.equal(process.exitCode, 1);
   assert.equal(state('session.json').status, 'closed'); assert.ok(state('session.json').error.includes('END-OF-MESSAGE'));
@@ -296,7 +300,7 @@ test('status never writes anything, also while a session record says it is runni
   const out = await capture(() => c.statusCommand());
   delete process.env.GUIDE_LOCK_HELD;
   assert.equal(fs.readFileSync(path.join(D, 'session.json'), 'utf8'), before); assert.equal(fs.statSync(path.join(D, 'session.json')).mtimeMs, mtime);
-  assert.match(out, /read only view/); assert.match(out, /PendingAck/); assert.match(out, /Waiting for the miner to acknowledge/);
+  assert.match(out, /read only view/); assert.match(out, /Local session state: running/); assert.match(out, new RegExp(CH_ID));
 });
 
 test('status with a closed channel reports it and leaves the record for the next run to clear', async () => {
@@ -304,7 +308,7 @@ test('status with a closed channel reports it and leaves the record for the next
   chain.setChannel(CH_ID, channelJson({ openedAt: 992, state: { closed: null } }));
   putState('session.json', { status: 'uncertain', startBlock: 990, channel: CH_ID });
   const out = await capture(() => c.statusCommand());
-  assert.match(out, /The channel is closed/); assert.equal(state('session.json').status, 'uncertain');
+  assert.match(out, /Closing transaction not located/); assert.equal(state('session.json').status, 'uncertain');
 });
 
 test('status without any session says so', async () => {
@@ -864,3 +868,60 @@ test('an unreadable or pruned state is not treated as proof that nothing was sig
 
 // The commands under test set process.exitCode to report a stop; that must not become the exit code of the test run.
 test.after(() => { process.exitCode = undefined; });
+
+
+test('incident: status discovers missing CLI channel, locates block 530120, verifies voucher and saves a resumable receipt', async () => {
+  reset();
+  chain.fin = 531284; chain.head = 531300;
+  chain.setNonces(ADDR, [[0, 0], [529635, 1]]);
+  chain.setChannel(CH_ID, channelJson({ openedAt: 529758, state: { closed: null } }));
+  chain.setChannelHistory(CH_ID, [
+    [529635, channelJson({ openedAt: 529635, state: { pendingAck: { ackDeadline: 530230 } } })],
+    [529758, channelJson({ openedAt: 529758, state: { open: null } })],
+    [530120, channelJson({ openedAt: 529758, state: { closed: null } })],
+  ]);
+  chain.extrinsic(529635, hex('a'));
+  chain.event(529635, 'computeChannel', 'ForceOpenRequested', { channelId: CH_ID, agent: ADDR, miner: ACCT.tmMiner, escrow: human(flop('0.9')), ackDeadline: '530230' });
+  chain.event(529635, 'transactionPayment', 'TransactionFeePaid', { who: ADDR, actualFee: human(8630186627681066n) });
+  chain.event(529635, 'system', 'ExtrinsicSuccess', {});
+  chain.extrinsic(530120, SETTLE_TX);
+  for (const [section, method, data] of [ok, settled, assetsIssued('0.9'), ledgerIssued('0.9'),
+    ['computeChannel', 'ValidatorFeeAccrued', { channelId: CH_ID, amount: human(flop('0.126')) }],
+    ['computeChannel', 'AuditFeeEarmarked', { channelId: CH_ID, amount: human(flop('0.009')) }],
+    assetsIssued('0.765', ACCT.tmMiner, '0xc0c7530b3840cb2e29ac8714fda06d6c1f353bcc20e2dbb156693c772bb4ad14'),
+    ledgerIssued('0.765', ACCT.tmMiner, '0xc0c7530b3840cb2e29ac8714fda06d6c1f353bcc20e2dbb156693c772bb4ad14')]) chain.event(530120, section, method, data);
+  putState('session.json', { status: 'uncertain', startBlock: 529501, startNonce: 0, startAlive: true, finishedBlock: 530098, finishedHead: 530115, channel: null, plan: { miner: ACCT.tmMiner, modelHash: MODEL14, escrow: '0.9' } });
+  process.env.GUIDE_STATUS_CHECKPOINT = '1';
+  try {
+    const out = await capture(() => c.statusCommand());
+    assert.match(out, /Payment channel found in finalized block 529635/);
+    assert.match(out, /Settlement block: 530120/);
+    assert.match(out, /RESULT: VERIFIED\. 0\.9 Agent vouchers/);
+    assert.match(out, /Miner voucher: 0\.765 \(both issuance events verified\)/);
+    assert.match(out, /Inference reply: Not captured/);
+    assert.equal(state('session.json').status, 'settled');
+    assert.equal(state('last-session.json').settlementBlock, 530120);
+    assert.equal(state('last-session.json').replyCaptured, false);
+    assert.equal(cliCalls().length, 0);
+    assert.ok(chain.stats.events < 10, 'must not scan hundreds of blocks');
+  } finally { delete process.env.GUIDE_STATUS_CHECKPOINT; }
+});
+
+test('cancelling a live CLI keeps the session uncertain and does not start automatic recovery RPC', async () => {
+  reset(); chain.setNonces(ADDR, [[0, 0]]);
+  await startSession(); queue('hang');
+  let before, timer;
+  try {
+    timer = setInterval(() => {
+      if (cliCalls().length) { clearInterval(timer); before = chain.finReads; process.emit('SIGINT'); }
+    }, 25);
+    const out = await capture(() => c.execute());
+    assert.match(out, /Session interrupted/);
+    assert.doesNotMatch(out, /Checking the blockchain now/);
+    assert.equal(state('session.json').status, 'uncertain');
+    assert.equal(state('session.json').endUnknown, true);
+    assert.equal(state('session.json').finishedHead, undefined);
+    assert.equal(chain.finReads, before);
+    assert.equal(process.exitCode, 130);
+  } finally { clearInterval(timer); process.exitCode = undefined; }
+});

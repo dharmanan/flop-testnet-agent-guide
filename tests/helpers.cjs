@@ -37,6 +37,7 @@ class FakeChain {
     this.head = head; this.fin = fin;
     this.blocks = new Map();
     this.channels = new Map();
+    this.channelHistory = new Map();
     this.accounts = new Map();
     this.miners = new Map();
     this.models = new Map();
@@ -83,6 +84,14 @@ class FakeChain {
   extrinsic(n, hash) { const b = this.block(n); b.extrinsics.push(hash); return b.extrinsics.length - 1; }
   setBalance(addr, free, latest = free) { this.accounts.set(addr, { free, latest }); }
   setChannel(id, c) { this.channels.set(id, c); }
+  setChannelHistory(id, history) { this.channelHistory.set(id, history); }
+  channelAt(id, n) {
+    const history = this.channelHistory.get(String(id).toLowerCase());
+    if (!history) return this.channels.get(String(id).toLowerCase());
+    let state = null;
+    for (const [from, value] of history) if (n >= from) state = value;
+    return state;
+  }
   addMiner(account, { active = true, cap = 75553n, rate = 4722n } = {}) {
     this.miners.set(account, { isActive: active });
     if (cap !== null) this.caps.set(account, cap);
@@ -118,7 +127,7 @@ class FakeChain {
         getBlockHash: async (n) => `h${n}`,
         getBlock: async (h) => { self.stats.getBlock++; const n = Number(String(h).slice(1)); return { block: { header: { hash: h }, extrinsics: self.block(n).extrinsics.map((x) => ({ hash: { toHex: () => x } })) } }; },
       } },
-      at: async (h) => ({ query: { ...self.api().query, system: {
+      at: async (h) => ({ query: { ...self.api().query, computeChannel: { ...self.api().query.computeChannel, channels: async id => { const c = self.channelAt(id, Number(String(h).slice(1))); return c ? opt({ toJSON: () => c }) : opt(null); } }, system: {
         events: async () => self.records(Number(String(h).slice(1))),
         account: async (a) => {
           const nonce = self.nonceAt(a, Number(String(h).slice(1)));

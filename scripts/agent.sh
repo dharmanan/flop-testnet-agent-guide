@@ -2,7 +2,20 @@
 set -euo pipefail
 umask 077
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-D="${FLOP_GUIDE_DIR:-$HOME/.flop/agent-guide}"
+# A new terminal must not silently fall back to an older wallet if multiple guide wallets exist.
+if [[ -z "${FLOP_GUIDE_DIR:-}" ]]; then
+  shopt -s nullglob
+  wallets=("$HOME"/.flop/agent-guide*/wallet.json)
+  shopt -u nullglob
+  if (( ${#wallets[@]} > 1 )); then
+    printf 'Multiple guide wallets exist. Select FLOP_GUIDE_DIR explicitly before running any command.\n' >&2
+    printf '  %s\n' "${wallets[@]%/wallet.json}" >&2
+    exit 2
+  fi
+  if (( ${#wallets[@]} == 1 )); then D="${wallets[0]%/wallet.json}"; else D="$HOME/.flop/agent-guide"; fi
+else
+  D="$FLOP_GUIDE_DIR"
+fi
 W="$D/wallet.json"
 CLI="$D/tools/node_modules/.bin/flop"
 export NODE_PATH="$D/tools/node_modules"
@@ -95,9 +108,12 @@ run)
   password
   GUIDE_PROMPT="$PROMPT" chain execute ;;
 status)
-  # Read only, so it never waits for the operation lock and is safe while a session is running.
+  # No signing. Save recovery checkpoints only while exclusively holding the lock.
   ready; wallet
-  if command -v flock >/dev/null && ! ( exec 8>>"$D/operation.lock"; flock -n 8 ) 2>/dev/null; then export GUIDE_LOCK_HELD=1; fi
+  if command -v flock >/dev/null; then
+    exec 8>>"$D/operation.lock"
+    if flock -n 8; then export GUIDE_STATUS_CHECKPOINT=1; else export GUIDE_LOCK_HELD=1; fi
+  fi
   chain status ;;
 recover)
   ready; wallet

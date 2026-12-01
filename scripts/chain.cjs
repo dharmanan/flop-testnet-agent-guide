@@ -3,7 +3,7 @@
 // values only, and never prints a password, seed or private key.
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const { bounded, childRun } = require('./lib/lifecycle.cjs');
 const { randomBytes } = require('crypto');
 
 const { GENESIS, RPC, FAUCET, EXPLORER, TENSORMESH_URL, TENSORMESH_PICK_URL, MINERS_URL, LIVE_URL, PICK_URL, VOUCHER, FIRST_VOUCHER_BLOCK,
@@ -124,7 +124,7 @@ async function withApi(fn, signal, label) {
   try { api = await abortable(connection, signal); }
   catch (e) { abandoned = true; if (label) progress('The RPC connection failed.'); throw e; }
   if (label) progress(`Connected to the RPC (${secs(t0)}).`);
-  try { return await fn(api); } finally { await api.disconnect(); }
+  try { return await fn(api); } finally { await bounded(Promise.resolve(api.disconnect()), 3000, 'RPC disconnect').catch(() => {}); }
 }
 
 async function balances(api, addr) {
@@ -153,27 +153,9 @@ async function unlock(password) {
   }
 }
 
-function runCli(args, { timeoutMs = 0, signal, env } = {}) {
-  return new Promise((resolve) => {
-    // The password reaches the CLI only through the environment, never through its arguments.
-    const child = spawn(CLI, ['--network', 'testnet', '--keystore', WALLET, '--password-env', 'FLOP_PW', ...args], {
-      env: env ? { ...process.env, ...env } : process.env, stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stdout = '', stderr = '', finished = false, timedOut = false, interrupted = false;
-    child.stdout.on('data', (c) => { stdout += c; });
-    child.stderr.on('data', (c) => { stderr += c; });
-    const limit = timeoutMs ? setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs) : null;
-    const onAbort = () => { interrupted = true; child.kill('SIGINT'); };
-    if (signal) { if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true }); }
-    const done = (code, extra = '') => {
-      if (finished) return;
-      finished = true;
-      if (limit) clearTimeout(limit);
-      if (signal) signal.removeEventListener('abort', onAbort);
-      resolve({ code, stdout, stderr: stderr + extra, timedOut, interrupted });
-    };
-    child.on('error', (e) => done(1, e.message));
-    child.on('close', (code) => done(code));
+function runCli(args, options = {}) {
+  return childRun(CLI, ['--network', 'testnet', '--keystore', WALLET, '--password-env', 'FLOP_PW', ...args], {
+    ...options, env: { ...process.env, ...options.env },
   });
 }
 function parseCliJson(...texts) {
@@ -957,19 +939,53 @@ async function plan(input) {
 
 async function inspectSession(s, { write }) {
   const addr = walletAddress();
-  return withApi(async (api) => {
+  if (!Number.isSafeInteger(s.startBlock) || s.startBlock < 0) throw Error('Session start block is invalid. No new payment is allowed.');
+  const canSave = write || (process.env.GUIDE_STATUS_CHECKPOINT === '1' && process.env.GUIDE_LOCK_HELD !== '1');
+  const key = JSON.stringify([addr, s.startBlock, s.startedAt || null, s.startNonce ?? null, s.finishedBlock ?? null, s.finishedHead ?? null, s.plan?.miner || null]);
+  let cp = canSave ? (readJson('session-checkpoint.json') || {}) : {};
+  if (cp.key !== key) cp = { key };
+  if (Number.isSafeInteger(s.openBlock) && s.openBlock >= s.startBlock) cp.openBlock = s.openBlock;
+  let active = true;
+  const started = Date.now();
+  const beat = setInterval(() => progress(`Checking session: ${Math.floor((Date.now() - started) / 1000)} seconds elapsed. No new payment is being made.`), 15000);
+  const save = (patch) => {
+    if (!active) throw Error('Session check ended.');
+    Object.assign(cp, patch);
+    if (canSave) writeJson('session-checkpoint.json', cp);
+  };
+  const persist = (data) => { if (canSave && active) writeJson('session.json', data); };
+  const job = withApi(async (api) => {
     const fin = await CH.finalizedNumber(api);
-    const bound = CH.inclusionBound(s);
-    const ids = new Set(s.channel ? [String(s.channel).toLowerCase()] : []);
-    if (!ids.size) {
+    if (s.endUnknown && s.stoppedAt && s.status === 'uncertain' && !s.channel && canSave) {
+      progress('Recording a conservative post-stop inclusion boundary...');
+      const head = (await api.rpc.chain.getHeader()).number.toNumber();
+      if (Number.isSafeInteger(head) && head >= fin && head >= s.startBlock) {
+        s = { ...s, finishedBlock: fin, finishedHead: head, endUnknown: false };
+        persist(s);
+      }
+    }
+    const bound = !s.endUnknown && Number.isSafeInteger(s.finishedBlock) ? CH.inclusionBound(s) : NaN;
+    const ids = new Set(s.channel ? [String(s.channel).toLowerCase()] : cp.channel ? [cp.channel] : []);
+    if (!ids.size && Number.isSafeInteger(s.startNonce) && s.startAlive) {
+      try {
+        const hit = await CH.discoverChannel(api, addr, s, { fin: Number.isSafeInteger(bound) ? Math.min(fin, bound) : fin, checkpoint: cp, save, progress });
+        if (hit) {
+          save({ channel: hit.id, openBlock: hit.block });
+          ids.add(hit.id);
+          persist({ ...s, status: 'uncertain', channel: hit.id, openBlock: hit.block });
+          progress(`Payment channel found in finalized block ${hit.block}: ${hit.id}`);
+        }
+      } catch (e) { if (!active) throw e; log('Fast channel lookup incomplete: ' + clean(e.message, 120)); log('Run status again to resume the saved lookup. No new payment was started.'); return { cleared: false, reports: [] }; }
+    }
+    if (!ids.size && !s.endUnknown && Number.isSafeInteger(s.finishedBlock) && s.status !== 'running') {
       // Fast, read only evidence from the wallet's account nonce. It needs a few requests, not a scan of every block.
       progress('Checking whether this wallet signed anything since the run started (account nonce, a few requests)...');
-      const ev = await CH.walletEvidence(api, addr, { startBlock: s.startBlock, startNonce: s.startNonce, startAlive: s.startAlive, finishedBlock: s.finishedBlock, finishedHead: s.finishedHead });
+      const ev = await CH.walletEvidence(api, addr, { startBlock: s.startBlock, startNonce: s.startNonce, startAlive: s.startAlive, finishedBlock: s.finishedBlock, finishedHead: s.finishedHead, progress });
       if (ev.verdict === 'none') {
         const note = ev.blocks.length ? ` The ${ev.blocks.length} transaction block(s) of this wallet in that time opened no channel.` : '';
         log(`No channel was opened. The wallet's nonce is ${ev.nonceNow} at finalized block ${ev.finalized}${ev.blocks.length ? '' : ', the same as at the start'}, no transaction of this wallet is waiting, and the last block where a transaction of this run could still be included has passed.${note}`);
         log('This is read from the blockchain account nonce, not from the CLI answer or the balance.');
-        if (write) writeJson('session.json', { ...s, status: 'not_opened', proof: { method: 'account-nonce', nonceStart: ev.nonceStart, nonceNow: ev.nonceNow, finalized: ev.finalized, checkedAt: new Date().toISOString() } });
+        persist({ ...s, status: 'not_opened', proof: { method: 'account-nonce', nonceStart: ev.nonceStart, nonceNow: ev.nonceNow, finalized: ev.finalized, checkedAt: new Date().toISOString() } });
         log(write ? 'You can start again. The next run asks for your confirmation again.' : 'The next run command clears the old record and asks for your confirmation again.');
         return { cleared: true, reports: [], proof: ev };
       }
@@ -982,50 +998,101 @@ async function inspectSession(s, { write }) {
         return { cleared: false, reports: [] };
       }
       if (ev.verdict === 'channels') ev.channels.forEach((c) => ids.add(c));
-      else log(`The fast check could not be completed${ev.reason ? ' (' + ev.reason + ')' : ''}. Falling back to reading blocks one by one; this can take several minutes.`);
+      else log(`The fast check could not be completed${ev.reason ? ' (' + ev.reason + ')' : ''}. Falling back to reading blocks one by one in bounded batches.`);
     }
     if (!ids.size) {
       // One run opens one channel, so the scan covers the run itself plus a margin for a late transaction.
-      const to = Math.min(fin, Number.isSafeInteger(bound) ? bound : s.startBlock + 1500);
+      const to = Math.min(fin, !s.endUnknown && Number.isSafeInteger(s.finishedBlock) && Number.isSafeInteger(bound) ? bound : fin);
       log(`Looking for channels opened by your wallet in blocks ${s.startBlock} to ${to}...`);
-      for (let i = s.startBlock, k = 0; i <= to && !ids.size; i += CH.SCAN_BATCH, k++) {
-        if (k > 0 && k % 10 === 0) progress(`Scanned blocks ${s.startBlock} to ${Math.min(i, to)} of ${to}...`);
-        const batch = Array.from({ length: Math.min(CH.SCAN_BATCH, to - i + 1) }, (_, j) => i + j);
+      for (let i = Math.max(s.startBlock, cp.scanNext || s.startBlock); i <= to && !ids.size && active; i += 2) {
+        progress(`Reading finalized blocks ${i}–${Math.min(i + 1, to)} of ${to}...`);
+        const batch = Array.from({ length: Math.min(2, to - i + 1) }, (_, j) => i + j);
         const found = await Promise.all(batch.map(async (n) => (await CH.blockEvents(api, n))
           .filter((e) => e.section === 'computeChannel' && ['ForceOpenRequested', 'ChannelOpened', 'OfferAccepted'].includes(e.method) && normalize(e.data.agent) === addr && hex64(e.data.channelId))
           .map((e) => String(e.data.channelId).toLowerCase())));
         found.flat().forEach((c) => ids.add(c));
+        // Never advance the cursor past a hit without saving that hit.
+        if (ids.size === 1) { const channel = [...ids][0]; save({ channel, scanNext: i + batch.length }); persist({ ...s, status: 'uncertain', channel }); }
+        else if (!ids.size) save({ scanNext: i + batch.length });
       }
     }
     if (!ids.size) {
-      const safeAfter = Number.isSafeInteger(bound) ? bound : (s.finishedBlock ?? s.startBlock) + 80;
+      const safeAfter = Number.isSafeInteger(bound) ? bound : Infinity;
       if (fin < safeAfter) {
-        log('No channel found yet, but a late transaction is still possible. Wait about two minutes and run: bash scripts/agent.sh status');
+        log('No channel found yet, but a late transaction is still possible. Run: bash scripts/agent.sh status');
         return { cleared: false, reports: [] };
       }
       log('No channel was found in the scanned blocks. This does not prove that no transaction can be included later. The session remains unresolved; do not start another payment.');
       return { cleared: false, reports: [] };
     }
+    if (ids.size !== 1) { log('Multiple channel candidates found; session remains unresolved.'); return { cleared: false, reports: [] }; }
     const reports = [];
     for (const id of ids) {
-      const r = await CH.channelReport(api, id, addr, { from: s.startBlock });
-      CH.printChannelReport(r, log);
+      progress(`Reading finalized channel ${id}...`);
+      const h = await api.rpc.chain.getBlockHash(fin);
+      const at = await api.at(h);
+      const ch = CH.readChannel(await at.query.computeChannel.channels(id));
+      if (!ch || normalize(ch.agent) !== addr || (s.plan?.miner && normalize(ch.miner) !== s.plan.miner) || (s.plan?.modelHash && String(ch.modelHash).toLowerCase() !== String(s.plan.modelHash).toLowerCase()) || (s.plan?.escrow && ch.escrow !== parseFlop(s.plan.escrow))) {
+        log('Channel identity could not be verified. Session remains unresolved.');
+        return { cleared: false, reports: [] };
+      }
+      const r = { id, found: true, state: ch.state, escrow: ch.escrow, channel: ch, finalized: fin, events: [], fees: null, refunded: null, terminal: null, openBlock: cp.openBlock ?? null, foreign: false, scanned: null };
+      log(`Channel ${id}`);
+      log(`  State on chain: ${ch.state} (finalized block ${fin})`);
+      if (ch.state === 'Closed') {
+        // Use exact closing extrinsic, not the mere existence of a Closed state.
+        const closeCp = cp.closeId === id ? cp : {};
+        if (cp.closeId !== id) save({ closeId: id, close: null });
+        const close = await CH.locateClosure(api, id, addr, { from: s.startBlock, fin, checkpoint: closeCp, save, progress });
+        if (close) {
+          r.terminal = close.terminal;
+          if (Number.isSafeInteger(cp.openBlock)) {
+            const openEvents = await CH.blockEvents(api, cp.openBlock);
+            const indexes = new Set(openEvents.filter(e => e.section === 'computeChannel' && String(e.data?.channelId).toLowerCase() === id).map(e => e.idx));
+            r.fees = openEvents.filter(e => e.section === 'transactionPayment' && e.method === 'TransactionFeePaid' && indexes.has(e.idx) && normalize(e.data.who) === addr).reduce((sum,e) => sum + rawNum(e.data.actualFee), 0n);
+            log('Verified opening transaction fees:', fmt(r.fees), 'FLOP');
+          }
+          if (close.terminal.data.refunded !== undefined) r.refunded = rawNum(close.terminal.data.refunded);
+          if (close.terminal.method === 'Settled') {
+            const v = await evaluate(api, close.found, close.tx, addr);
+            if (v.channel?.id !== id || (s.tx && s.tx.toLowerCase() !== close.tx.toLowerCase())) { log('Settlement identity mismatch. No new payment is allowed.'); return { cleared: false, reports: [] }; }
+            report(v);
+            if (!v.verified) return { cleared: false, reports: [] };
+            const previous = readJson('last-session.json');
+            const captured = previous?.channel === id && previous?.settle_tx === close.tx && previous?.replyCaptured === true;
+            log('Inference reply:', captured ? 'Captured by official CLI.' : 'Not captured; chain settlement is verified independently.');
+            const receipt = { ...(previous?.channel === id ? previous : {}), ...s.plan, wallet: addr, startBlock: s.startBlock, channel: id, settle_tx: close.tx, settlementBlock: close.found.number, cooperative: v.channel.cooperative, replyCaptured: captured, voucherVerified: true, savedAt: new Date().toISOString() };
+            if (canSave && active) { writeJson('last-session.json', receipt); persist({ ...s, status: 'settled', channel: id, tx: close.tx, settlementBlock: close.found.number }); }
+            reports.push(r);
+            return { cleared: true, reports, verified: true };
+          }
+          CH.printChannelReport(r, log);
+        } else {
+          // Historical storage might be unavailable or start state already closed.
+          // Do not mistake a bare Closed state for voucher issuance.
+          log('Closing transaction not located. Settlement/voucher result remains unverified.');
+          return { cleared: false, reports: [r] };
+        }
+      }
       reports.push(r);
     }
     if (reports.every((r) => r.state === 'Closed')) {
-      if (write) writeJson('session.json', { ...s, status: 'closed', channel: reports[0].id });
+      persist({ ...s, status: 'closed', channel: reports[0].id });
       log('\nThe channel is closed, so the escrow was either paid out or refunded.');
       log(write ? 'You can start again. The next run asks for your confirmation again.' : 'The next run command clears the old record and asks for your confirmation again.');
       return { cleared: true, reports };
     }
-    if (write) writeJson('session.json', { ...s, status: 'uncertain', channel: reports[0].id });
+    persist({ ...s, status: 'uncertain', channel: reports[0].id });
     log('\nThe channel is not closed yet. Do not start another session.');
     const need = CH.describeNeed(reports[0].channel, fin);
     log(need.text);
     if (need.action === 'wait') log('Wait, then run: bash scripts/agent.sh status');
     else if (need.action !== 'none') log('You can complete it now with: bash scripts/agent.sh recover');
     return { cleared: false, reports, need };
-  });
+  }, undefined, 'Connecting to FLOP Testnet for session verification...');
+  try { return await bounded(job, 180000, 'Session verification'); }
+  catch (e) { log('Session verification incomplete: ' + clean(e.message, 200)); log('Saved evidence is preserved. Run status again to resume; no new payment was started.'); return { cleared: false, reports: [] }; }
+  finally { active = false; clearInterval(beat); }
 }
 
 // The status command: read only and safe while another guide command is running.
@@ -1033,9 +1100,16 @@ async function statusCommand() {
   const s = readJson('session.json');
   if (process.env.GUIDE_LOCK_HELD === '1') log('Another guide command is running right now (probably a session). This is a read only view.\n');
   if (!s || !['running', 'uncertain'].includes(s.status)) {
-    log('No session is waiting for a result.');
+    if (s?.status === 'settled' && hex64(s.tx) && Number.isSafeInteger(s.settlementBlock)) {
+      const verified = await visibleRead(() => verifyTx({ tx: s.tx, block: s.settlementBlock, wallet: walletAddress() }), 90000, 'Settlement verification');
+      if (!verified.verified) process.exitCode = 3;
+      const receipt = readJson('last-session.json');
+      log('Inference reply:', receipt?.replyCaptured ? 'Captured by official CLI.' : 'Not captured.');
+    } else log('No session is waiting for a result.');
   } else {
-    await inspectSession(s, { write: false });
+    if (process.env.GUIDE_LOCK_HELD === '1') { log('Local session state:', s.status, s.channel || '(channel not known yet)'); return; }
+    const result = await inspectSession(s, { write: false });
+    if (!result.cleared) process.exitCode = 3;
   }
   const l = readJson('last-session.json');
   if (l) log('\nLast saved session:', l.settle_tx);
@@ -1151,8 +1225,10 @@ async function evaluate(api, found, tx, wallet) {
   const events = (await at.query.system.events()).filter((r) => r.phase.isApplyExtrinsic && r.phase.asApplyExtrinsic.toNumber() === found.idx);
   const r = { block: found.number, tx, wallet, success: false, channel: null, assetUnits: 0n, ledgerUnits: 0n, assetEvents: 0, ledgerEvents: 0, validatorFee: 0n, audit: 0n, reasons: [] };
   const settled = [], fees = [], audits = [];
+  const issues = [];
   for (const { event: e } of events) {
     const name = `${e.section}.${e.method}`, d = e.data.toHuman();
+    if (name === 'assets.Issued' || name === 'ledger.Issued') issues.push({ name, d });
     if (name === 'system.ExtrinsicSuccess') r.success = true;
     if (name === 'computeChannel.Settled') settled.push(d);
     if (name === 'computeChannel.ValidatorFeeAccrued') fees.push(d);
@@ -1166,6 +1242,11 @@ async function evaluate(api, found, tx, wallet) {
       r.channel = { id: String(d.channelId).toLowerCase(), state: c.state, escrow: c.escrow, minerPaid: rawNum(d.minerPaid), cooperative: d.cooperative === true || d.cooperative === 'true' };
       r.validatorFee = fees.filter((x) => x.channelId === d.channelId).reduce((n, x) => n + rawNum(x.amount), 0n);
       r.audit = audits.filter((x) => x.channelId === d.channelId).reduce((n, x) => n + rawNum(x.amount), 0n);
+      const miner = normalize(c.miner);
+      const minerInstrument = '0xc0c7530b3840cb2e29ac8714fda06d6c1f353bcc20e2dbb156693c772bb4ad14';
+      const a = issues.filter(x => x.name === 'assets.Issued' && normalize(x.d.owner) === miner && String(x.d.assetId).toLowerCase() === minerInstrument);
+      const l = issues.filter(x => x.name === 'ledger.Issued' && normalize(x.d.beneficiary) === miner && String(x.d.instrument).toLowerCase() === minerInstrument);
+      r.minerVoucher = a.length === 1 && l.length === 1 && rawNum(a[0].d.amount) === rawNum(l[0].d.units) && rawNum(a[0].d.amount) === r.channel.minerPaid ? r.channel.minerPaid : null;
       break;
     }
   }
@@ -1174,6 +1255,7 @@ async function evaluate(api, found, tx, wallet) {
   else if (r.channel.state !== 'Closed') r.reasons.push(`The channel is ${r.channel.state}, not Closed.`);
   if (found.number < FIRST_VOUCHER_BLOCK) r.reasons.push(`Block ${found.number} is before the first eligible block ${FIRST_VOUCHER_BLOCK}.`);
   if (!r.assetEvents || !r.ledgerEvents) r.reasons.push('The voucher issuance events for this wallet and the Agent voucher instrument were not both found.');
+  else if (r.assetEvents !== 1 || r.ledgerEvents !== 1) r.reasons.push('Voucher issuance events are ambiguous.');
   else if (r.assetUnits !== r.ledgerUnits) r.reasons.push('assets.Issued and ledger.Issued amounts do not match.');
   else if (r.assetUnits <= 0n) r.reasons.push('The issued voucher amount is zero.');
   r.verified = r.reasons.length === 0;
@@ -1193,6 +1275,7 @@ function report(r) {
     log('Validator fee:   ', fmt(r.validatorFee), 'FLOP');
     log('Audit reserve:   ', fmt(r.audit), 'FLOP');
   }
+  if (r.channel) log('Miner voucher:', r.minerVoucher !== null && r.minerVoucher !== undefined ? fmt(r.minerVoucher) + ' (both issuance events verified)' : 'Not independently verified.');
   log('Agent voucher instrument:', VOUCHER);
   log('assets.Issued to wallet:', fmt(r.assetUnits), `(${r.assetEvents} event)`);
   log('ledger.Issued to wallet:', fmt(r.ledgerUnits), `(${r.ledgerEvents} event)`);
@@ -1237,6 +1320,7 @@ async function verifyCommand(args) {
   if (!last) throw Error('No saved session yet. Run: bash scripts/agent.sh run');
   const wallet = walletAddress();
   if (last.wallet !== wallet) throw Error('The saved session belongs to a different wallet.');
+  if (Number.isSafeInteger(last.settlementBlock)) return (await verifyTx({ tx: last.settle_tx, wallet, block: last.settlementBlock })).verified;
   const from = await withApi(async (api) => {
     const c = CH.readChannel(await api.query.computeChannel.channels(last.channel));
     return c ? c.openedAt : last.startBlock;
@@ -1275,7 +1359,7 @@ async function execute() {
 
   // Refresh everything right before spending: balance, fees, the miner lists and the chain records.
   step('Reading the wallet balance from the chain...');
-  let start = await withApi(async (api) => {
+  let start = await bounded(withApi(async (api) => {
     const b = await balances(api, addr);
     const ed = BigInt(api.consts.balances.existentialDeposit.toString());
     if (b.finalized < escrow + M.FEE_RESERVE || b.finalized - escrow - M.OPEN_FEE_ESTIMATE < ed) {
@@ -1287,7 +1371,7 @@ async function execute() {
     // The nonce at the start is what lets a later check prove, in a few requests, whether this run signed anything.
     const st = await CH.accountState(api, await retry(() => api.rpc.chain.getBlockHash(b.block)), addr).catch(() => null);
     return { block: b.block, nonce: st ? st.nonce : null, alive: st ? st.alive : null };
-  }, undefined, 'Connecting to the FLOP Testnet RPC (up to 30 seconds)...');
+  }, undefined, 'Connecting to the FLOP Testnet RPC (up to 30 seconds)...'), 120000, 'Pre-payment checks');
   const summary = { kind: p.kind, source: p.source, name: p.name, model: p.model, modelHash: p.modelHash, miner: p.miner, endpoint: p.endpoint, escrow: p.escrow };
   const startNonce = start.nonce, startAlive = start.alive;
   start = start.block;
@@ -1296,41 +1380,50 @@ async function execute() {
   removeFile('plan.json');
 
   step(`Opening a payment channel of ${p.escrow} FLOP with ${p.miner} (${M.LABEL[p.source].split(' (')[0]}). The official CLI is running and waits up to ${Math.round(rpcTimeout / 1000)} seconds for the RPC.`);
-  log('This can take several minutes. Do not close the terminal or start anything else. Ctrl+C stops it safely.');
+  log('The CLI has a 35 minute hard limit (acknowledgement and session time). Progress is shown every 15 seconds. Ctrl+C stops the local process, not an on-chain payment.');
   const stop = interruptible();
-  const monitor = CH.startMonitor({ connect: () => hooks.connect(), addr, startBlock: start, log });
-  let r;
+  const monitor = CH.startMonitor({ connect: () => hooks.connect(), addr, startBlock: start, startNonce, plan: summary, log, onChannel: (channel, openBlock) => {
+    const saved = readJson('session.json');
+    if (saved?.status === 'running' && saved.startBlock === start) writeJson('session.json', { ...saved, channel, ...(Number.isSafeInteger(openBlock) ? { openBlock } : {}) });
+  } });
+  let r, monitored;
   try {
     r = await runCli(['session', 'run', '--via', 'force', '--miner', p.miner, '--endpoint', p.endpoint, '--model', p.source === 'tayadesu' ? p.modelHash : p.model,
-      '--max-flop', p.escrow, '--max-duration', String(MAX_DURATION), '--max-tokens', String(MAX_TOKENS), `--prompt=${prompt}`, '--json'], { signal: stop.signal, env: { FLOP_RPC_TIMEOUT_MS: String(rpcTimeout) } });
+      '--max-flop', p.escrow, '--max-duration', String(MAX_DURATION), '--max-tokens', String(MAX_TOKENS), `--prompt=${prompt}`, '--json'], { signal: stop.signal, timeoutMs: 2100000, onProgress: progress, env: { FLOP_RPC_TIMEOUT_MS: String(rpcTimeout) } });
   } finally {
+    // Stop the monitor even if spawning the CLI fails. Never wait indefinitely for a read.
+    monitored = await monitor.stop();
     stop.release();
   }
-  const seenChannel = (await monitor.stop()).channelId;
+  const seenChannel = readJson('session.json')?.channel || monitored?.channelId || null;
+  if (r.interrupted || r.timedOut || stop.signal.aborted) {
+    const reply = parseCliJson(r.stdout, r.stderr) || {};
+    const saved = readJson('session.json');
+    if (hex64(reply.channel) && hex64(reply.settle_tx)) writeJson('last-session.json', { wallet: addr, ...summary, startBlock: start, channel: reply.channel.toLowerCase(), settle_tx: reply.settle_tx.toLowerCase(), replyCaptured: typeof reply.reply === 'string' && reply.reply.length > 0, savedAt: new Date().toISOString() });
+    writeJson('session.json', { ...saved, status: 'uncertain', channel: hex64(reply.channel) ? reply.channel.toLowerCase() : seenChannel, ...(hex64(reply.settle_tx) ? { tx: reply.settle_tx.toLowerCase() } : {}), stoppedAt: new Date().toISOString(), endUnknown: true });
+    log(r.timedOut ? 'CLI time limit reached.' : 'Session interrupted.');
+    log('Payment outcome is not assumed. Local record preserved. Run: bash scripts/agent.sh status');
+    process.exitCode = r.timedOut ? 3 : 130;
+    return;
+  }
   const ok = r.code === 0 ? parseCliJson(r.stdout) : null;
 
   if (ok && hex64(ok.settle_tx) && hex64(ok.channel)) {
     const receipt = {
       wallet: addr, startBlock: start, ...summary, channel: ok.channel.toLowerCase(), settle_tx: ok.settle_tx.toLowerCase(),
-      cooperative: ok.cooperative === true, verified_turns: ok.verified_turns, completion_tokens: ok.completion_tokens, finish_reason: ok.finish_reason, savedAt: new Date().toISOString(),
+      cooperative: ok.cooperative === true, verified_turns: ok.verified_turns, completion_tokens: ok.completion_tokens, finish_reason: ok.finish_reason, replyCaptured: typeof ok.reply === 'string' && ok.reply.length > 0, savedAt: new Date().toISOString(),
     };
     writeJson('last-session.json', receipt);
     writeJson(`session-${Date.now()}.json`, receipt);
-    writeJson('session.json', { status: 'uncertain', startBlock: start, ...nonceField, plan: summary, channel: receipt.channel, tx: receipt.settle_tx });
-    step('Inference finished and the channel settled. The reply follows.');
+    writeJson('session.json', { ...readJson('session.json'), status: 'uncertain', channel: receipt.channel, tx: receipt.settle_tx });
+    step('The CLI returned a reply and settlement reference; verifying on chain.');
     log('\nModel reply:\n' + clean(ok.reply, 4000));
     log('\nChannel:', receipt.channel);
     log('Settlement transaction:', receipt.settle_tx);
     log('Cooperative:', receipt.cooperative, '| verified inference turns:', receipt.verified_turns, '| completion tokens:', clean(receipt.completion_tokens, 10));
-    step('Locating the settlement transaction and waiting for finality (up to 4 minutes)...');
-    const from = await withApi(async (api) => {
-      const c = CH.readChannel(await api.query.computeChannel.channels(receipt.channel));
-      return c ? Math.max(start, c.openedAt) : start;
-    });
-    const v = await verifyTx({ tx: receipt.settle_tx, wallet: addr, from, waitMs: 240000 });
-    progress(v.verified ? 'Settlement and voucher events verified on chain.' : 'The settlement or the vouchers are not verified yet.');
-    if (!v.verified) process.exitCode = 3;
-    else writeJson('session.json', { status: 'settled', startBlock: start, ...nonceField, plan: summary, channel: receipt.channel, tx: receipt.settle_tx });
+    step('Verifying the finalized settlement and vouchers...');
+    const v = await inspectSession(readJson('session.json'), { write: true });
+    if (!v.verified) { log('Settlement or voucher verification is incomplete. Run: bash scripts/agent.sh status'); process.exitCode = 3; }
     return;
   }
 
@@ -1340,9 +1433,11 @@ async function execute() {
   const channel = hex64(e.channel) ? e.channel.toLowerCase() : seenChannel;
   // The best block matters as much as the finalized one: a transaction is born at the best block, which can be well ahead
   // of the finalized block when finality lags, and its last possible inclusion is counted from there.
-  const ends = await withApi(async (api) => ({ finishedBlock: await CH.finalizedNumber(api), finishedHead: (await retry(() => api.rpc.chain.getHeader())).number.toNumber() })).catch(() => ({ finishedBlock: start }));
+  // Save the uncertain outcome before any further RPC read.
+  writeJson('session.json', { ...readJson('session.json'), status: 'uncertain', channel, error: message, endUnknown: true, stoppedAt: new Date().toISOString() });
+  const ends = await bounded(withApi(async (api) => ({ finishedBlock: await CH.finalizedNumber(api), finishedHead: (await retry(() => api.rpc.chain.getHeader())).number.toNumber() })), 30000, 'Session end check').catch(() => ({}));
   const { finishedBlock, finishedHead } = ends;
-  writeJson('session.json', { status: 'uncertain', startBlock: start, ...nonceField, finishedBlock, ...(finishedHead !== undefined ? { finishedHead } : {}), plan: summary, channel, error: message });
+  writeJson('session.json', { ...readJson('session.json'), status: 'uncertain', startBlock: start, ...nonceField, ...(finishedBlock !== undefined ? { finishedBlock } : {}), ...(finishedHead !== undefined ? { finishedHead } : {}), endUnknown: finishedHead === undefined, plan: summary, channel, error: message });
   log('\nThe session did not finish normally.');
   log('Complete message from the miner or the CLI:');
   log(message);
@@ -1359,23 +1454,33 @@ async function execute() {
 
 // Entry
 
+async function visibleRead(fn, ms, label) {
+  const started = Date.now();
+  progress(label + '...');
+  const timer = setInterval(() => progress(`${label}: ${Math.floor((Date.now() - started) / 1000)} seconds elapsed.`), 15000);
+  try { return await bounded(Promise.resolve().then(fn), ms, label); }
+  finally { clearInterval(timer); }
+}
+
 async function main() {
   const [cmd, ...args] = process.argv.slice(2);
+  log('Data directory:', D);
+  if (fs.existsSync(WALLET)) { try { log('Selected wallet:', walletAddress()); } catch { log('Selected wallet: unreadable'); } }
   switch (cmd) {
     case 'wallet': return createWallet();
-    case 'balance': return showBalance();
+    case 'balance': return visibleRead(showBalance, 90000, 'Balance check');
     case 'limits': return showLimits();
     case 'claim': return claim(args);
     case 'claim-check': return claimCheck(args);
     case 'funded': return forgetClaim();
-    case 'miners': return showMiners(args);
-    case 'plan': return plan(args);
+    case 'miners': return visibleRead(() => showMiners(args), 180000, 'Miner check');
+    case 'plan': return visibleRead(() => plan(args), 360000, 'Session planning');
     case 'execute': return execute();
     case 'status': return statusCommand();
     case 'recover-plan': return recoverPlan(args[0]);
     case 'recover-run': return recoverRun();
-    case 'verify': if (!(await verifyCommand(args))) process.exitCode = process.exitCode || 3; return;
-    case 'example': if (!(await example())) process.exitCode = 3; return;
+    case 'verify': if (!(await visibleRead(() => verifyCommand(args), 180000, 'Voucher verification'))) process.exitCode = process.exitCode || 3; return;
+    case 'example': if (!(await visibleRead(example, 90000, 'Example verification'))) process.exitCode = 3; return;
     default: throw Error('Unknown command.');
   }
 }

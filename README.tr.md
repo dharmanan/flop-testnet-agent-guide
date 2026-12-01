@@ -229,11 +229,13 @@ Nonce cüzdanınızın işlemlerini gösteriyorsa bunlar ikili aramayla bulunur 
 
 Faucet talebi başarılı olduktan sonra transfer işlem hash'inden kanıtlanır: explorer'ın cevabı yalnızca nereye bakılacağını gösteren bir ipucudur, blok her zaman RPC'den okunur ve aynı hash'i ve transfer olaylarını içermelidir; ipucu yoksa en yeni bloklar önce okunur.
 
-İlk kanal hâlâ açıkken ikinci bir oturum engellenir. Kanal açma sonucu belirsizse ve taramada kanal bulunmazsa kayıt belirsiz kalır; sınırlı tarama geç gelen bir işlemin imkânsız olduğunu kanıtlamaz. Ne olduğunu salt okunur blockchain sorgularıyla kontrol edin. Bu komut hiçbir komutu beklemez ve hiçbir şeyi değiştirmez, bu yüzden başka bir terminalde oturum çalışırken de kullanabilirsiniz:
+İlk kanal hâlâ açıkken ikinci bir oturum engellenir. Kanal açma sonucu belirsizse ve taramada kanal bulunmazsa kayıt belirsiz kalır; sınırlı tarama geç gelen bir işlemin imkânsız olduğunu kanıtlamaz. Ne olduğunu salt okunur blockchain sorgularıyla kontrol edin. Bu komut zincire işlem göndermez. İşlem kilidini alabiliyorsa finalize edilmiş arama sınırlarını ve doğrulanmış makbuzu yerel dizine kaydeder. Başka bir komut çalışıyorsa yalnızca kayıtlı yerel durumu gösterir. RPC kontrolü süre sınırlıdır; tamamlanmadığında aynı status komutu kaldığı yerden devam eder:
 
 ```bash
 bash scripts/agent.sh status
 ```
+
+Oturum doğrulama kontrolü başına 180 saniye sınır vardır. CLI için onay ve inference süresini kapsayan ayrı 35 dakikalık üst sınır vardır; Ctrl+C yerel işlemi durdurur, belirsiz ödeme kaydını korur. Birden fazla rehber cüzdanı varsa her komuttan önce `FLOP_GUIDE_DIR` açıkça seçilmelidir. Kapalı kanal tek başına voucher kanıtı değildir; kapanış işlemi ve ihraç olayları doğrulanmalıdır.
 
 Bir hatadan sonra escrow'un geri gelmesi beklenir. Oturumu başlatan FLOP CLI, miner'ın onay süresinin dolmasını (600 blok, yaklaşık 10 dakika) bekler ve iadeyi zincirden kendisi ister. Bundan önce terminali kapattıysanız kanal açık kalabilir. FLOP dokümantasyonu bu durum için izin gerektirmeyen üç çağrı sayıyor: miner'ın hiç onaylamadığı kanal için süresi dolduktan sonra `expire_force_open`, en fazla süreyi settlement olmadan aşmış Open kanal için `timeout`, ve challenge penceresi bitmiş zorla settle edilmiş kanal için `finalize`. 1 Aralık 2026'da canlı Testnet'in runtime metadata'sını da okudum: üç çağrı da mevcut, yalnızca kanal kimliği alıyor ve izin gerektirmeyen çağrılar olarak tanımlanıyor. CLI 0.10.5'te yalnızca `finalize` için komut var. `recover` komutu kanalın durumunu blockchain üzerinde kontrol eder, hangi çağrının uygulanacağını söyler, tahmini ücreti gösterir ve yalnızca siz YES yazıp parolanızı girdikten sonra o tek çağrıyı gönderir:
 
@@ -323,7 +325,7 @@ claim new                    reddedilmiş bir talepten sonra bilerek yeni talep 
 funded                       takılı kalmış yerel talep işaretini temizler, nonce geçmişe taşınır
 miners                       iki kaynaktan kontrollerden geçen miner'ları listeler
 run [MODEL]                  oturum seçer, onay alır, çalıştırır ve voucher'ı doğrular
-status                       bitmemiş oturumu salt okunur kontrol eder, her zaman kullanılabilir
+status                       oturumu kontrol eder, ödeme yapmaz; boşta ise ilerleme kaydeder
 recover [CHANNEL_ID]         takılı kalmış kanalı belgelenmiş çağrıyla, YES onayından sonra tamamlar
 verify [TX_HASH BLOCK [WALLET_ADDRESS]]   settlement ve voucher kontrolü
 example                      benim herkese açık örnek işlemimi doğrular

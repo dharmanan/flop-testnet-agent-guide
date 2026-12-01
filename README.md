@@ -229,11 +229,13 @@ If the nonce shows transactions of your wallet, they are located by bisection an
 
 After a successful faucet claim, the transfer is proven from the transaction hash: the explorer's answer is only a hint where to look, the block is always read from the RPC and must hold the same hash and the transfer events; without a hint the newest blocks are read first.
 
-A second session is blocked while the first channel is still open. If the opening result is uncertain and a scan finds no channel, the record remains unresolved: a limited scan cannot prove that a late transaction is impossible. Check what happened with read only blockchain queries. This command never waits for another command and changes nothing, so you can use it while a session is running in another terminal:
+A second session is blocked while the first channel is still open. If the opening result is uncertain and a scan finds no channel, the record remains unresolved: a limited scan cannot prove that a late transaction is impossible. Check what happened with read only blockchain queries. This command sends no transaction. When it can obtain the operation lock, it saves finalized lookup checkpoints and verified receipts in the guide directory. If another command is running, it only displays the saved local state. RPC checks have a time limit; rerun status to resume an incomplete lookup:
 
 ```bash
 bash scripts/agent.sh status
 ```
+
+Session verification is bounded to 180 seconds per check. The CLI has a separate 35 minute hard limit covering acknowledgement and inference; Ctrl+C stops the local process and retains uncertain payment records. If multiple guide wallets exist, set `FLOP_GUIDE_DIR` explicitly before any command. A closed channel is not evidence of a voucher by itself; the closing transaction and issuance events must be verified.
 
 After a failure, the miner is expected to give the escrow back. The FLOP CLI that started the session waits for the miner's acknowledgement deadline (600 blocks, about 10 minutes) and then asks the chain for the refund itself. If you closed the terminal before that, a channel can stay open. FLOP's documentation names three permissionless calls for that case: `expire_force_open` for a channel the miner never acknowledged, after its deadline, `timeout` for an Open channel that passed its maximum duration without a settlement, and `finalize` for a force settled channel after its challenge window. I also read the runtime metadata of the live Testnet on December 1, 2026: all three calls exist, take only a channel ID and are described as permissionless. CLI 0.10.5 only has a command for `finalize`. The `recover` command checks the channel state on the blockchain, tells you which call applies, shows the estimated fee and sends that single call only after you type YES and enter your password:
 
@@ -323,7 +325,7 @@ claim new                    start a fresh claim on purpose after a refused one
 funded                       clear a stuck local claim marker, the nonce moves to the history
 miners                       list the miners that pass the checks, from both sources
 run [MODEL]                  choose a session, confirm, run it, then verify vouchers
-status                       check an unfinished session, read only, always available
+status                       check a session, no payment; save checkpoints when unlocked
 recover [CHANNEL_ID]         complete a stuck channel with the documented call, after your YES
 verify [TX_HASH BLOCK [WALLET_ADDRESS]]   check a settlement and vouchers
 example                      verify my public example transaction
